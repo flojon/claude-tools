@@ -199,9 +199,12 @@ class SafeParser(argparse.ArgumentParser):
 
 
 def non_negative(text):
-    value = int(text)
+    try:
+        value = int(text)
+    except ValueError:
+        value = -1
     if value < 0:
-        raise argparse.ArgumentTypeError("must be 0 or more")
+        raise argparse.ArgumentTypeError("must be a whole number, 0 or more")
     return value
 
 
@@ -244,13 +247,13 @@ def main():
         print(f"warning: skipped binary-looking file (NUL bytes): {show(path)}", file=sys.stderr)
     if not removed and not added:
         if skipped or binary:
-            print(f"warning: no changed lines found: {skipped + len(binary)} renamed, mode-only, empty "
-                  "or binary file(s) were skipped", file=sys.stderr)
+            print(f"warning: no changed lines found: {skipped + len(binary)} file(s) skipped "
+                  f"({skipped} renamed/mode-only/empty, {len(binary)} binary)", file=sys.stderr)
         else:
             print("warning: no changed lines found: empty diff, or the pathspec matched nothing",
                   file=sys.stderr)
     blocks, moved_added, moved_removed = find_moves(removed, added, args.min_lines)
-    rest = "; use --max-rows 0 or a pathspec to see the rest"
+    rest = "; use --max-rows 0, or add `-- <path>` to narrow"
 
     print(f"== {show(args.base)}...{show(args.head)}: removed lines numbered at merge-base {merge_base[:10]}, "
           f"added lines at {show(args.head)}")
@@ -288,7 +291,7 @@ def main():
               f"{sum(moved_removed)} of {len(removed)} removed lines moved")
     if skipped or binary:
         totals += (f"; {skipped + len(binary)} file(s) not compared "
-                   f"({skipped} rename, mode-only or empty, {len(binary)} binary)")
+                   f"({skipped} renamed/mode-only/empty, {len(binary)} binary)")
     print(f"\n== {totals}")
 
 
