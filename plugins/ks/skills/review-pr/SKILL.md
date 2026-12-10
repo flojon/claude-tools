@@ -33,7 +33,7 @@ You are the **orchestrator**: dispatch one fresh subagent per phase (Agent tool,
 
    **A stacked PR is reviewed against the parent PR's head, not `baseRefName`.** The body or branch name may say the PR builds on another one (`gh pr view <m> --json headRefOid,state,commits` for the parent `<m>`), or `git log origin/<baseRefName>..HEAD` may list commits that are also in the parent's `commits` — that is how you tell `files` includes an earlier PR's changes, including after GitHub retargets the PR to the default branch once its base merges. Use the parent's `headRefOid` rather than its branch name, which is usually deleted after a merge: `git fetch origin pull/<m>/head` if the SHA is not local, and diff from it when it is an ancestor of the head (`git merge-base --is-ancestor`), else from `git merge-base <headRefOid> HEAD` after a rebase. Say which base you used.
 
-   **Size it.** Over about 50 files or 3000 added lines, return `size_warning`, so the human chooses between a full review and a narrowed one before Phase 2 starts — a silent narrowing of a large PR drops exactly what colleague reviews find most: test value, naming, consistency, reuse. Count from the PR JSON's `additions`/`deletions`, not the `files` list (`gh` truncates it near 100 entries), and discount lockfiles and generated files.
+   **Size it.** Over about 50 files or 3000 added lines, return `size_warning`, so the size and rough cost are said up front. Count from the PR JSON's `additions`/`deletions`, not the `files` list (`gh` truncates it near 100 entries), and discount lockfiles and generated files.
 
 2. **Determine ownership** — this decides, at the end, whether fixing is even on the table:
 
@@ -53,7 +53,7 @@ You are the **orchestrator**: dispatch one fresh subagent per phase (Agent tool,
    git worktree add --detach ".claude/worktrees/$SLUG" FETCH_HEAD
    ```
 
-   A reused worktree is refreshed the same way, inside it, with no named branch to collide with a force-push: `git -C <worktree_path> fetch origin "pull/<n>/head"` then `git -C <worktree_path> checkout --detach FETCH_HEAD`.
+   A reused worktree is refreshed the same way, inside it. A named local branch would reject a force-push, and git refuses to update a branch checked out in a worktree: `git -C <worktree_path> fetch origin "pull/<n>/head"` then `git -C <worktree_path> checkout --detach FETCH_HEAD`.
 
    Then check it still merges into `baseRefName` — the branch GitHub will merge into, not a stack base. `mergeStateStatus` alone can lag a base that moved minutes ago, so fetch it first (`--write-tree` needs git 2.38+):
 
@@ -87,7 +87,7 @@ You are the **orchestrator**: dispatch one fresh subagent per phase (Agent tool,
 - `context`: the ticket text if one is linked, else the PR description
 - `diff_range`: `<base>...<head>`, with the stack base when the PR is stacked
 - `merge_conflict`: true | false | unknown
-- `size_warning`: `null` | `{files, added_lines}` — non-null means ask the human for a full review or a narrowed one before dispatching Phase 2
+- `size_warning`: `null` | `{files, added_lines}` — non-null means tell the human the size and expected cost before dispatching Phase 2; it does not wait for an answer
 - `blocked`: `null` | `{reason}` — non-null means stop and tell the human rather than dispatching Phase 2
 
 ## Phase 2 — Review loop
@@ -97,7 +97,7 @@ You are the **orchestrator**: dispatch one fresh subagent per phase (Agent tool,
 - `fix_mode: report-only` — a round subagent never edits the branch; findings come back untouched, for the human to act on in Phase 3
 - `diff_range` — Phase 1's value for round 1; later rounds, see below
 - `verify_legs` — pass through Phase 1's value
-- `seed_axes` — unset by default, so pr-review-loop computes round 1 fresh from its own axis table (including its default type-design predicate) against the whole diff. When Phase 1 returned `size_warning`, ask the human which they want: **full** leaves it unset; **narrowed** sets `seed_axes` to correctness and security and, if they name the files or directories that matter most, limits `diff_range` to those paths (`-- <paths>`). Say in the report which paths and axes were not reviewed
+- `seed_axes` — unset by default, so pr-review-loop computes round 1 fresh from its own axis table (including its default type-design predicate) against the whole diff. A large PR (`size_warning`) is still reviewed in full by default. Narrow it only if you judge the full review not worth its cost: set `seed_axes` to correctness and security and, if some files or directories clearly matter most, limit `diff_range` to them (`-- <paths>`). Say up front and in the report which paths and axes were not reviewed, since a silent narrowing drops what colleague reviews find most: test value, naming, consistency, reuse
 - `cap`: **1 round** by default; `--rounds N` raises it
 
 pr-review-loop never posts anywhere on its own — it hands back each round's `round_summary` and writes it to `notes_path`. That is exactly what this skill needs: nothing touches the PR until Phase 3 asks the human.
@@ -119,7 +119,7 @@ Follow pr-review-loop's "caller's control loop" section as written; when it exit
 
 Once the loop exits, you hold the final round's `must_fix`, `rejected`, `round_summary`, and the cumulative round history pr-review-loop wrote to `notes_path`.
 
-1. **Summarize for the human:** what ran (axes, rounds, and anything a `size_warning` narrowed out), what's still outstanding (`must_fix` unresolved), what was rejected and why, and the `merge_conflict` result — `true` means the PR cannot merge as it stands; `unknown` says the check could not run. Write this summary to `SUMMARY="$(git rev-parse --absolute-git-dir)/pr-review-summary-<n>.md"` — the `$SUMMARY` the posting commands below read from.
+1. **Summarize for the human:** what ran (axes, rounds, and anything narrowed out of a large PR), what's still outstanding (`must_fix` unresolved), what was rejected and why, and the `merge_conflict` result — `true` means the PR cannot merge as it stands; `unknown` says the check could not run. Write this summary to `SUMMARY="$(git rev-parse --absolute-git-dir)/pr-review-summary-<n>.md"` — the `$SUMMARY` the posting commands below read from.
 2. **Offer to post it**, asking which of:
    - **comment only** — `gh pr review <n> --comment --body-file "$SUMMARY"`
    - **approve** — offer this only when `must_fix` is empty and `merge_conflict` is `false`; `gh pr review <n> --approve --body-file "$SUMMARY"`
@@ -143,12 +143,6 @@ This phase ends the run once an action is taken or the human declines all of the
 | Posting a review or fixing code without the human choosing to | Visible, hard-to-reverse actions on a pull request. This skill only offers; the human decides. |
 | Offering to fix a PR that isn't the human's own | Editing someone else's branch on your own initiative isn't a review, it's an unrequested contribution. |
 | Approving with an open `must_fix` | The entire point of request-changes is that it's still there. |
-| Approving with `merge_conflict` true or unknown | The PR cannot merge as it stands, or nobody checked. |
-| Diffing a stacked PR against `baseRefName` | The parent's commits flood the review; use the parent's `headRefOid`. |
-| Dispatching a large PR with `size_warning` set without asking | The human picks full or narrowed; a silent narrowing drops what colleague reviews find. |
-| Re-diffing from the last reviewed SHA after a rebase or base merge | It carries everyone else's commits; use the delta rule in Phase 2. |
-| Fetching a PR into a named local branch | A force-push is rejected, or git refuses to touch a branch checked out in a worktree; fetch to `FETCH_HEAD` and detach. |
-| Setting `merge_conflict` from any non-zero `merge-tree` exit | A missing ref also exits 1; only `CONFLICT` output means conflict. |
 | Re-running a round against a diff nothing has touched since the last one | It will just restate the same findings at the same cost. |
 | Rediscovering verify legs from scratch | implement-ticket's Recon cache already has them for this repo — read it, don't redo it. |
 | Treating a draft PR as ready for review | The author may have left it a draft specifically because it isn't ready — ask before assuming otherwise. |
@@ -156,9 +150,6 @@ This phase ends the run once an action is taken or the human declines all of the
 
 ## Red flags
 
-- About to offer approve while `merge_conflict` is not `false`
-- About to dispatch Phase 2 with `size_warning` set before the human chose full or narrowed
-- About to diff a stacked PR against `baseRefName`, or a later round from the last SHA after a rebase
 - About to call `gh pr review --approve` or `--request-changes` without having asked which action the human wants
 - About to fix a finding on a PR that belongs to someone else
 - About to offer to fix without first checking `is_own_pr`
