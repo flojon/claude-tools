@@ -30,7 +30,7 @@ Run fresh-context reviewer subagents against a diff, round after round, until a 
 - `axes_dispatched`, `axes_reported`, `axes_unreported`: `[{axis, reason}]` — `dispatched == reported ∪ unreported`, and a round cannot return `decision: stop` while `axes_unreported` is non-empty
 - `must_fix`: `[{summary, axis, fixed}]` — `fixed` is always `false` under `fix_mode: report-only`
 - `rejected`: `[{summary, reason}]`
-- `round_summary`: the round's write-up — axes dispatched/reported/unreported (with why), what was found, fixed, and rejected — as markdown text; what the caller does with it (post it, save it, discard it) is entirely the caller's call, never this skill's
+- `round_summary`: the round's write-up — axes dispatched/reported/unreported (with why), what was found, fixed, and rejected — as markdown text, with every must-fix and worth-fixing finding recorded as step 4 describes; what the caller does with it (post it, save it, discard it) is entirely the caller's call, never this skill's
 - `decision`: `continue | stop`, with `decision_reason`
 - `next_round_recommendation`: the live axis list for the next round — meaningful only when `decision == continue` (see "Round 2 onward narrows by default" below; never a bare `full`/`light` label)
 - `flags`: `[]` or any of `thrash`, `whack-a-mole`, `diverging`, `out-of-scope-finding`, `unexpected-commit`, `self-referential` — non-empty means the caller stops and asks the human, cap or no cap
@@ -105,7 +105,7 @@ A round subagent's first step is reconstructing round history from disk, not mem
 
    These go through the same triage as everything else. A bot is a reviewer that is confidently wrong at a higher rate, not a lower one. A passing bot check is not an approval and not a review seat — never block a round waiting for one, and never count its silence as a clean pass; note that it did not report and move on. If the repo has a reviewer that only runs on a manual trigger, say so in the report so the human can fire it — do not trigger it directly, since that spends someone else's quota.
 
-4. **Triage every finding** as must-fix / worth-fixing / noise, per superpowers:receiving-code-review. Verify each claim against the code before accepting it — a wrong finding earns a written rebuttal, not a compliant edit.
+4. **Triage every finding** as must-fix / worth-fixing / noise, per superpowers:receiving-code-review. Verify each claim against the code before accepting it — a wrong finding earns a written rebuttal, not a compliant edit. Record every must-fix and worth-fixing finding with its severity, your confidence in it (high — clearly wrong, breaks a rule the repo states, or verified on both sides; medium — depends on context the author may know better; low — preference or partial information), `file:line` on the diff's new side, and the finding and its consequence in one to three sentences: a caller that reports to a human ranks and words its output from these, and has no other way to get them.
 
    **A settled decision is noise, not a finding.** A choice explained in the ticket, the PR description, a commit body or a review thread has already been made; verify the stated reason against the code before accepting it, and raise the choice again when the reason is wrong, saying why. An author's say-so alone never settles a defect: settling a design never exempts a security flaw, data loss, or a test from having to be able to fail.
 
