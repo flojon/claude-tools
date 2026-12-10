@@ -29,7 +29,7 @@ Then, before Phase 3, dispatch one more fresh subagent. It gets each PR's `workt
 - **Flags and config:** a secret, flag or default that one PR needs is provisioned by some PR in the set.
 - **Scope:** together, do the PRs cover what the ticket asks — or does each assume another PR handles a part nobody does?
 
-It returns each finding as `{finding, target PR, severity}`, plus a list of checked-and-matching items marked ✓ so the human sees they were checked rather than skipped, and appends to each affected PR's notes file.
+It returns each finding as `{finding, target PR, severity}`, plus one line naming what it covered (e.g. "checked: names, contracts, deploy order, flags/config, ticket scope"), and appends to each affected PR's notes file.
 
 A mismatch targets the PR that has to change, or both when either could. Cross-PR findings are verified and triaged like round findings (must-fix, worth-fixing, noise) and merged into the target PR's `must_fix` or worth-fixing, so they gate approve, request-changes and the fix offer. A gap no PR owns is reported at set level, and attached to a PR the human picks.
 
@@ -108,7 +108,7 @@ Follow pr-review-loop's "caller's control loop" section as written; when it exit
 
 Once the loop exits, you hold the final round's `must_fix`, `rejected`, `round_summary`, and the cumulative round history pr-review-loop wrote to `notes_path`.
 
-1. **Summarize for the human:** what ran (axes, rounds), what's still outstanding (`must_fix` unresolved), what was rejected and why. With several PRs, ownership, `must_fix`, the post offer and the fix offer are per PR: each PR's `$SUMMARY` carries the cross-PR findings naming it plus the ✓ list. Write this summary to `SUMMARY="$(git rev-parse --absolute-git-dir)/pr-review-summary-<n>.md"` — the `$SUMMARY` the posting commands below read from.
+1. **Summarize for the human:** what ran (axes, rounds), what's still outstanding (`must_fix` unresolved), what was rejected and why. With several PRs, ownership, `must_fix`, the post offer and the fix offer are per PR: each PR's `$SUMMARY` carries the cross-PR findings naming it plus the covered line. Write this summary to `SUMMARY="$(git rev-parse --absolute-git-dir)/pr-review-summary-<n>.md"` — the `$SUMMARY` the posting commands below read from.
 2. **Offer to post it**, asking which of:
    - **comment only** — `gh pr review <n> --comment --body-file "$SUMMARY"`
    - **approve** — offer this only when `must_fix` is empty; `gh pr review <n> --approve --body-file "$SUMMARY"`
