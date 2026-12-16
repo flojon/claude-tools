@@ -6,11 +6,11 @@ user-invocable: false
 
 # PR Review Loop
 
-Run fresh-context reviewer subagents against a diff, round after round, until a round stops earning its cost — measured, and recorded, not felt.
+Run fresh-context reviewer subagents against a finished diff, and re-check only what their findings changed. The caller invoking this skill is the request to dispatch them; a review done in the caller's own context doesn't count as a round, because it can't read the change fresh. Wait for every reviewer of a round to report before deciding the round or ending your turn.
 
-**Core principle:** the caller is never satisfied into stopping. It stops when a round returns nothing new, or the round cap is hit.
+**The loop is done when** a round leaves no unresolved must-fix finding — under `fix-inline`, the fixes it made have been checked by a following round — or the round cap is hit. A round that only found worth-fixing items or noise ends it; a reviewer saying "looks good" does not, on its own. The cap is a cost backstop, not a target.
 
-**REQUIRED SUB-SKILLS:** superpowers:requesting-code-review (dispatching reviewers), superpowers:receiving-code-review (triaging what they return).
+superpowers:requesting-code-review and superpowers:receiving-code-review describe dispatching reviewers and triaging what they return.
 
 ## What the caller supplies
 
@@ -56,7 +56,7 @@ A round subagent's first step is reconstructing round history from disk, not mem
 
    A leg marked `ci-green` for this exact commit is that result already: record its run URL in `notes_path` instead of running it again. Run only the legs without one.
 
-   **Fail-check the tests that guard the change — this is not optional.** CI only ever shows that tests pass; whether a test can fail is the one thing no green run says. This step is run by the round subagent, not reviewers, in every caller of this skill, including implement-ticket's fix-inline loop. Work in a separate scratch worktree (`git -C <review-worktree> worktree add --detach <path> HEAD`, started from the commit under review and independent of the current directory; a plain branch checkout fails because the PR branch is already checked out) or copy, never the review worktree or PR branch; under `report-only` that branch is never edited. Break the behaviour the test claims to pin with one targeted mutation — revert the fix, shift the boundary it asserts, drop the branch it covers — run only that test, record red or green in `notes_path`, and discard the scratch (`git worktree remove --force <path>`). Bound it: at most a few tests, prioritising those guarding the core change. A test that stays green is a finding, at least worth-fixing: it reads as coverage and proves nothing. Reasoning that a test "would fail" is not a fail-check. Skip only when the test cannot run here (a container, service or deployed environment you don't have), the toolchain or dependencies are unavailable, or the restore/build cost is disproportionate; say so in `notes_path` so reviewers treat "can it fail" as unverified rather than settled.
+   **Fail-check the tests that guard the change.** CI only ever shows that tests pass; whether a test can fail is the one thing no green run says. This step is run by the round subagent, not reviewers, in every caller of this skill, including implement-ticket's fix-inline loop. Work in a separate scratch worktree (`git -C <review-worktree> worktree add --detach <path> HEAD`, started from the commit under review and independent of the current directory; a plain branch checkout fails because the PR branch is already checked out) or copy, never the review worktree or PR branch; under `report-only` that branch is never edited. Break the behaviour the test claims to pin with one targeted mutation — revert the fix, shift the boundary it asserts, drop the branch it covers — run only that test, record red or green in `notes_path`, and discard the scratch (`git worktree remove --force <path>`). Bound it: at most a few tests, prioritising those guarding the core change. A test that stays green is a finding, at least worth-fixing: it reads as coverage and proves nothing. Reasoning that a test "would fail" is not a fail-check. Skip only when the test cannot run here (a container, service or deployed environment you don't have), the toolchain or dependencies are unavailable, or the restore/build cost is disproportionate; say so in `notes_path` so reviewers treat "can it fail" as unverified rather than settled.
 
    **Reviewers must not re-run the full suite.** N reviewers each running the matrix is N-1 redundant runs of a result already in hand, and on a loaded machine it is what makes timing-sensitive tests flake and builds crawl. What a reviewer should run is small and targeted: a throwaway probe that proves one finding, or a filtered run of the tests their finding touches.
 
@@ -68,7 +68,7 @@ A round subagent's first step is reconstructing round history from disk, not mem
    python "<this skill's directory>/scripts/moved-code.py" <base> <head>   # or python3, whichever of the two actually runs
    ```
 
-   `<this skill's directory>` is the folder holding this SKILL.md: the plugin's `skills/pr-review-loop`, where the skill was loaded from. On Windows `python3` is often a Store stub that exits without running anything, so try `python` first there.
+   `<this skill's directory>` is the folder holding this SKILL.md, wherever the skill was loaded from. On Windows `python3` is often a Store stub that exits without running anything, so try `python` first there.
 
    It lists moved blocks (head location ← base location; removed lines are numbered at the merge-base, added lines at head), copied blocks (the same removed code added twice: the copy is new code), and every added or removed line that didn't move, up to 1000 rows per section (`--max-rows 0` lifts the cap; a pathspec after `--` narrows it). Files it could not compare (pure renames, mode-only changes, empty files, binary-looking files) are counted in the last line, and binary ones are listed by path: read those from the diff itself, and the non-binary ones with `git diff --summary -M <base>...<head>`. Renamed files that were also edited are compared. Put the output in `notes_path` and tell reviewers: moved blocks are pre-existing code, the rest is the change. A moved block marked as differing in indentation or line endings is read, not trusted. A block boundary inside one function means it was reordered or split, so that function is read whole; a reorder within one file mostly shows as plain +/- lines, because git diffs it as in-place edits, so a function that looks rewritten may only have moved. A pathspec after `--` narrows the diff, but hides moves that cross its edge.
 
@@ -111,7 +111,7 @@ A round subagent's first step is reconstructing round history from disk, not mem
 
 5. **Under `fix_mode: fix-inline`, fix must-fix and agreed worth-fixing now**, and log rejections and their reasons in `notes_path`. **Under `fix_mode: report-only`, fix nothing** — hand the triaged findings back to the caller. A later round on the same diff only finds something new once the caller (or a human) has changed the code in between; dispatching one against an unchanged diff just re-reports round 1.
 
-6. **Evaluate whether another round is worth it.** Record `decision`/`decision_reason` either way.
+6. **Decide whether another round earns its cost**, and record `decision`/`decision_reason`. Under `fix-inline`, `continue` only when this round fixed a must-fix finding: the next round checks those fixes, scoped to the delta and to the axes that found them (plus security, if earned). Fixing worth-fixing items alone doesn't earn a round unless the fix changed the design or touched code that earns security. Under `report-only`, `stop` — a new round only earns its cost once someone has changed the code.
 
 7. **Write `round_summary` and append it to `notes_path`.** Carry the cumulative history: for each round, the axes dispatched/reported/unreported (with why), what was found, fixed, and rejected, so a reader arriving at any moment sees the whole story in one place. **This loop never posts anywhere** — no `gh pr comment`, no `gh issue comment` — a round is a fresh-context subagent with no way to ask a human first, so writing to a PR or ticket is always the caller's decision, made in the caller's own context, not something a round does on its own initiative. Return `round_summary` to the caller; whether and where to post it is entirely up to them.
 
@@ -159,35 +159,3 @@ Stop that round's subagent now that its report is read; before dispatching the n
 If `axes_unreported` is non-empty, the round has not completed: re-dispatch the missing axis or accept the record before moving on. If `flags` is non-empty, stop and ask the human before dispatching anything further. Otherwise: if `decision == stop`, or the round just run hit the cap, exit the loop and record why; otherwise dispatch the next round scoped to `next_round_recommendation`'s axis list, passed forward as the next round's `seed_axes`.
 
 **Hitting the cap never means shipping a known defect.** Under `fix_mode: fix-inline`, fix that round's must-fix findings even though the loop is stopping, and say plainly in the report that those fixes were not independently re-reviewed. Under `fix_mode: report-only`, hand the unresolved must-fix findings back to the caller exactly as found — there is nothing here for this skill to fix.
-
-## Common mistakes
-
-| Mistake | Why it bites |
-|---|---|
-| Running every axis because the list has six | Axes are earned by what the change touches. An unearned axis costs a reviewer and returns nits. |
-| Every reviewer re-running the full suite | The loop already ran it and can hand them the output. Reviewers run targeted probes, not the matrix. |
-| A full fan-out against a one-function fix | Re-confirms axes that went quiet about code that has not changed. Run a light round instead. |
-| Reading "small diff" as "low risk" | A twenty-line change to a confinement check or a credential path is small and dangerous. Judge the neighbourhood, not the line count. |
-| Introducing an axis in a late round | Rounds that should be converging start finding worse defects than the rounds before them — a scheduling mistake, not a discovery. |
-| Narrowing later rounds in a way that drops security | Security never retires once earned, regardless of what later rounds find. |
-| Trusting a reviewer's missing report as a clean pass | A reviewer that returned no findings and no verdict didn't review. Record it in `axes_unreported`, never assume clean. |
-| Backgrounding reviewers and ending the turn to wait for them | The round is made to hand back before any reviewer reports. Dispatch them in the foreground, all in one message. |
-| Concluding a new test "would fail" without breaking the code and running it | An assertion like `>= before` stays green whatever the code does. Only a mutation run shows the test can go red. |
-| Calling a test failure a finding without re-running it alone | Under heavy parallel load, timing-sensitive tests fail in code the change never touched. Confirm in isolation first. |
-| Patching the next instance of a defect already patched twice | The class is the finding. Ask whether it fails closed, and whether it needs to handle that input at all. |
-| Treating a bot comment as authoritative | It is a reviewer with a higher false-positive rate. Verify it like any other finding. |
-| Implementing a finding that hasn't been verified | Reviewers are confidently wrong at a steady rate. Check first, under either `fix_mode`. |
-| Under `report-only`, dispatching another round with nothing changed | Nothing will differ from the last round's findings; a round only earns its cost after a real edit landed. |
-| Dispatching the next round without stopping a completed round's leftover subagent | It outlives its own view of the branch and can misdiagnose a later round's commit as a rogue session. |
-| Calling a round's findings converging when they live entirely in invented scaffolding | It's reviewing its own harness, not the diff. Exit regardless of the cap. |
-
-## Red flags
-
-- About to add a review axis in a later round — it belonged in round 1
-- About to narrow later rounds in a way that drops the security axis
-- About to dispatch the next round without stopping a completed round's leftover subagent
-- About to write a probe command that could block on stdin instead of using a heredoc
-- About to call a round's findings converging when they live entirely in invented scaffolding
-- About to begin the next round with a reviewer still outstanding from this one
-- About to dispatch a reviewer with `run_in_background: true`, or to end the turn while one is still running
-- About to trigger a repo's manual-only automated reviewer directly instead of naming it in the report

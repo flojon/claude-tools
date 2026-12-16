@@ -7,11 +7,11 @@ description: Use when asked to review a pull request, give a second opinion on s
 
 Take an existing pull request through the same fresh-context review loop implement-ticket runs mid-build, then hand the human a decision: post it, approve it, request changes, or — on their own PR — fix it first.
 
-**Core principle:** same as pr-review-loop's — you do not stop because you are satisfied, you stop when a round earns nothing. But this skill never edits someone else's branch on its own initiative, and it never submits a review without being told to: fixing and posting are always offered, never assumed.
+**Done means** the human has the findings, triaged and ranked, and has chosen what to do with them. Two boundaries hold throughout: this skill never edits someone else's branch on its own initiative, and never submits a review without being told to — fixing and posting are offered, not assumed, because both are visible to everyone on the PR.
 
 **Flags:** `--rounds N` (default 1; raise it to keep looping even without an intervening fix — useful when the PR keeps getting pushed to while you watch it). It is meant to be paired with something re-invoking this skill on an interval, such as the `loop` skill, rather than run alone: Phase 2's own change-detection already skips a round when nothing has moved since the last one, so `--rounds N` by itself just burns the cap sitting idle in one dispatch. `--no-fix` skips the fix offer even on the human's own PR.
 
-**REQUIRED SUB-SKILLS:** pr-review-loop (running the review), superpowers:requesting-code-review, superpowers:receiving-code-review, superpowers:test-driven-development (only if the fix offer is accepted), superpowers:verification-before-completion (before any green claim).
+**Sub-skills:** pr-review-loop runs the review. superpowers:test-driven-development suits the fix, if the fix offer is accepted.
 
 ## Orchestration model
 
@@ -125,7 +125,7 @@ A mismatch targets the PR that has to change, or both when either could. Cross-P
 
 ## Phase 2 — Review loop
 
-**Runs as:** you drive it, per **REQUIRED SUB-SKILL pr-review-loop**; each round is its own fresh subagent dispatch, with:
+**Runs as:** you drive it, per pr-review-loop; each round is its own fresh subagent dispatch, with:
 
 - `fix_mode: report-only` — a round subagent never edits the branch; findings come back untouched, for the human to act on in Phase 3
 - `diff_range` — Phase 1's value for round 1; later rounds, see below
@@ -202,12 +202,3 @@ This phase ends the run once an action is taken or the human declines all of the
 | Reviewing PRs that ship together one at a time and stopping there | Each can be correct alone while the pair is broken: a renamed field on one side only, a frontend that ships before the backend it needs. |
 | Cross-PR findings left out of a PR's `must_fix` | The PR's own review is clean, so it gets approved while the pair is still broken. |
 | Reading pr-review-loop's `report-only` findings as already fixed | Nothing was edited. `fixed` is `false` on every one of them until Phase 3 says otherwise. |
-
-## Red flags
-
-- About to call `gh pr review --approve`, `--request-changes` or `gh api .../reviews` without having asked which action the human wants
-- About to fix a finding on a PR that belongs to someone else
-- About to offer to fix without first checking `is_own_pr`
-- About to dispatch another round against a diff nothing has touched since the last one
-- About to treat a `report-only` round's findings as fixed
-- About to approve one PR of a set without its cross-PR findings
