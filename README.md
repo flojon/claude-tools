@@ -23,3 +23,7 @@ Each plugin below is installed independently — installing this marketplace doe
 2. Add its content under `plugins/<name>/skills/`, `plugins/<name>/agents/`, `plugins/<name>/commands/`, and/or `plugins/<name>/hooks/` as needed.
 3. Add an entry to `.claude-plugin/marketplace.json` with `"source": "./plugins/<name>"`.
 4. Document it in this README.
+
+## Measuring skill changes
+
+`evals/` holds a harness that runs implement-ticket headless against an already-solved ticket and compares skill variants on score, cost, tokens and time. See [evals/README.md](evals/README.md).
