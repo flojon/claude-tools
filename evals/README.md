@@ -1,38 +1,126 @@
 # Skill evals
 
-Measures whether a change to the `ks` skills helps, by running implement-ticket headless against a ticket that has already been solved and comparing variants on score and cost.
+Measures whether a change to the `ks` skills helps, by running implement-ticket headless against tickets that have already been solved and comparing variants on quality, cost and time. The reasoning behind the design is in [DESIGN.md](DESIGN.md).
+
+## Quick start
+
+```bash
+python3 evals/run_eval.py --check-case --case EXAMPLE-123        # do the graders work? no agent, no cost
+python3 evals/run_eval.py --experiment evals/experiments/adaptive-2x2.json \
+  --case EXAMPLE-123 --case EXAMPLE-456 --model <model> --dry-run # run order and budget ceiling
+```
+
+Drop `--dry-run` to start it. If it is interrupted, or stops after three infrastructure failures in a row, continue with `--resume evals/results/<timestamp>`.
+
+To compare two versions of the skills without an experiment file:
 
 ```bash
 python3 evals/run_eval.py --case EXAMPLE-123 \
   --variant before=origin/main --variant after=plugins/ks --runs 2
 ```
 
-A variant is `label=<git ref>`, which exports `plugins/ks` at that ref, or `label=<directory>`, which is copied at start so later edits don't leak into the run. Runs interleave the variants, so drift over time affects both alike. Results go to `evals/results/<timestamp>/` (gitignored): one directory per run with `transcript.jsonl` and `result.json`, plus `summary.md`.
+Results go to `evals/results/<timestamp>/` (gitignored):
+
+| File | Holds |
+|---|---|
+| `report.md` | what the evidence supports, comparisons, quality against cost, behaviour, every run, configuration |
+| `summary.md` | the short table of averages |
+| `runs.csv` | one row per run, for your own analysis |
+| `manifest.json` | everything needed to reproduce it: variants and their hashes, tickets, seed, run order, versions |
+| `run-NNN/` | `result.json`, `transcript.jsonl`, `session/` (one file per subagent) and grader logs |
+| `skill-N/` | the exact skill text each variant ran |
+
+Both reports are rewritten after every run. `python3 evals/report.py <dir>` rebuilds them, and `--remeasure` also recomputes behaviour from the stored transcripts, so an improved metric can be applied to old runs.
+
+## Variants
+
+A `--variant` is one of:
+
+- a name defined in `variant_defs/variants.json`, such as `adaptive-reviews`;
+- `label=<git ref>`, which exports `plugins/ks` at that ref;
+- `label=<directory>`, copied at start so later edits don't leak into the run.
+
+| Named variant | Delegation of implementation | Review |
+|---|---|---|
+| `baseline` | the original skills, before the rewrite | |
+| `outcome-oriented` | prescribed | prescribed loop |
+| `adaptive-delegation` | agent decides | prescribed loop |
+| `adaptive-reviews` | prescribed | agent decides depth |
+| `fully-adaptive` | agent decides | agent decides depth |
+| `self-review` | prescribed | no independent reviewers |
+
+```bash
+python3 evals/variants.py list
+python3 evals/variants.py diff adaptive-reviews                  # what it changes in its base
+python3 evals/variants.py diff fully-adaptive adaptive-reviews   # between two variants
+```
+
+A named variant is a pinned commit plus one level per *factor*. A level lists whole Markdown sections to replace, by heading, with files from `variant_defs/sections/`. A missing or duplicated heading is an error, and so are two factors claiming the same section. Everything not listed stays byte-identical, including intake, recon, "Done means" and Phase 6's final verification; the tests check this.
+
+**To test another instruction,** copy its section from the skill into `variant_defs/sections/`, change one thing, then add a level and a variant to `variants.json`. Don't edit a level that already has results: add a new one. The shipped skills are never touched.
+
+## Experiments
+
+An experiment file names variants, repetitions, a seed, margins and comparisons. Each comparison has a `treatment` and a `control` list. With two variants on each side it averages over the other factor, so the 2×2 uses every run for both questions. `uptake` names a behaviour metric that shows whether the instruction changed what the agent did.
+
+- `adaptive-2x2.json`: should delegation and review depth be prescribed or left to the agent?
+- `independent-review.json`: do fresh-context reviewers justify their cost?
+
+`margins` set the smallest effect worth caring about. **Decide them before looking at results.**
 
 ## What a run does
 
 1. **Fixture.** It creates a local bare `origin` holding only the case's base commit as `main`, then clones it. The real fix, later commits and other branches are absent, so the agent can't find the answer in history.
 2. **Agent.** It runs `claude -p` in the clone with the variant loaded through `--plugin-dir`. Isolation:
-   - the installed `ks` plugin is disabled;
+   - the installed `ks` plugin is disabled, and a run where the variant isn't the only `ks` plugin loaded counts as an infrastructure failure;
+   - it works in a throwaway directory under `--work-dir` that doesn't name the variant;
+   - it can't read the cases directory, the results, or the source repos, through either Bash or the file tools. Claude Code does tell it which directories are denied;
    - every MCP server is off, so there are no tracker writes;
    - `gh` runs with an empty config, so it can't reach GitHub;
-   - permissions are `acceptEdits`, with no permission bypass. Bash runs in Claude Code's sandbox (needs `bubblewrap` and `socat` on Linux): writes are confined to the run directory, the temp dir and the NuGet/.NET caches, and network to the NuGet hosts. `podman` runs outside the sandbox through the allowlist. Commands Claude Code always asks about (`VAR=$(…) cmd`, loops over `$VAR`, writes into `.git`) are still denied, and counted.
+   - permissions are `acceptEdits`, with no permission bypass. Bash runs in Claude Code's sandbox (needs `bubblewrap` and `socat` on Linux): writes are confined to the throwaway directory, the temp dir and the NuGet/.NET caches, and network to the NuGet hosts. `podman` runs outside the sandbox through the allowlist. Commands Claude Code always asks about (`VAR=$(…) cmd`, loops over `$VAR`, writes into `.git`) are still denied, and counted.
 
    Other user-level plugins, such as superpowers, still load in every variant.
 3. **Grade.** It takes the newest commit the agent made on any branch, copies the case's hidden graders into it, and runs the case's commands.
-4. **Measure.** It records:
-   - cost in USD
-   - tokens (input, output, cache read/write) summed across models, which covers subagents
-   - wall-clock minutes
-   - turns
-   - tool calls
-   - Agent dispatches, and whether any reviewer subagent reported back (`reviewed`): a run can pass every grader without an independent review
-   - permission denials
-   - whether the run finished
+   If a reviewer ran, it also grades the commit that existed when the first one started, which shows what review changed in that same run (`--no-checkpoint` skips this).
+4. **Measure and classify.** See below.
+
+Runs come in randomized blocks: each ticket and repetition runs every variant once, in random order. Graders run agent-written code outside the sandbox, without GitHub tokens in the environment.
+
+## What is measured
+
+**Outcome of a run**
+
+| Class | When | In comparisons |
+|---|---|---|
+| `success` | every required grader passed | yes |
+| `agent_failure` | a required grader failed, no commit, or the time or budget limit was hit | yes |
+| `infra_failure` | API error, crash, fixture failure, variant not loaded | no; kept, listed, and rerun (`--retry-infra`, default once) |
+| `inconclusive` | a required grader timed out or couldn't start, or an unexplained error | no; kept and listed |
+
+**Behaviour**, computed by `measure.py` with no model involved:
+
+- *Read directly:* cost, tokens, model requests, time, tool calls by category, tool errors, characters returned into context, skills invoked, peak context, permission denials, and each subagent with its time and tool calls.
+- *Rules of thumb, so check transcripts before relying on them:*
+  - A subagent's **role** comes from the words of its dispatch.
+  - A **review wave** is a group of reviewers running at the same time.
+  - **Stages** are bounded by the first source edit or implementation dispatch, and the first and last reviewer.
+  - **Verification** outcomes are read from the command's result, and are `unknown` when a chain or pipe hides which command failed.
+  - **Repeated calls** are identical calls by one agent with no edit in between.
+  - Edits made through Bash (`sed -i`, a heredoc) aren't seen as edits.
+- *Estimated:* cost by role, stage and subagent. Each model's reported cost is shared out by token weight.
+
+The `turns` column in `summary.md` is the CLI's own `num_turns`. It can miss most of a run that waited for subagents, so prefer *main requests* in `report.md`.
+
+"Actionable findings" has no direct count, because reviewers report in free text. Use *edits after first review* and *what review changed* instead.
 
 ## Reading the numbers
 
-One run per variant is an anecdote: an agent run varies a lot between attempts. Use `--runs 3` or more before concluding that a change helped. Following the article this harness came from, a change is worth keeping when the score holds and cost drops. The score is the case's graders; check transcripts for anything the graders can't see.
+Each comparison gets a verdict: `better`, `worse`, `no meaningful difference`, `suggestive`, or `inconclusive`. **Inconclusive doesn't mean equal.** It means the data can't tell.
+
+- Check *uptake* first. If both sides behaved the same, the instruction had no effect to measure.
+- If every run passes every grader, the tickets are too easy to show a quality difference. More repetitions won't fix that; harder tickets will.
+- The intervals describe run-to-run variation on the tickets you ran. More tickets say more about the skill than more repetitions of the same ones.
+- The behaviour tables are exploratory. With that many rows, some will differ by chance.
 
 Each run is capped by the case's `max_budget_usd` (default $30) and `timeout_minutes`.
 
@@ -46,6 +134,7 @@ Cases live outside this public repo, in `~/.local/share/ks-evals/cases/<name>/` 
   {
     "repo": "~/src/some-service",
     "base_commit": "<sha of the fix's parent>",
+    "solution_commit": "<sha of the real fix, for --check-case only>",
     "default_branch": "main",
     "prompt_file": "prompt.md",
     "timeout_minutes": 120,
@@ -53,15 +142,26 @@ Cases live outside this public repo, in `~/.local/share/ks-evals/cases/<name>/` 
     "setup": ["optional shell commands run in the fresh clone"],
     "extra_allowed_tools": ["Bash(npm:*)"],
     "graders": [
-      {"name": "ticket-criteria", "copy": {"graders/HiddenTests.cs": "Tests/HiddenTests.cs"},
+      {"name": "ticket-criteria", "dimension": "acceptance", "copy": {"graders/HiddenTests.cs": "Tests/HiddenTests.cs"},
        "run": "dotnet test Tests/Tests.csproj --filter HiddenTests"},
-      {"name": "suite-green", "run": "dotnet test"},
-      {"name": "added-tests", "changed_path_matches": "Tests/*"}
+      {"name": "suite-green", "dimension": "regression", "run": "dotnet test"},
+      {"name": "added-tests", "dimension": "verification", "required": false, "changed_path_matches": "Tests/*"},
+      {"name": "in-scope", "dimension": "maintainability", "required": false, "changed_paths_within": ["Src/Billing/*", "Tests/*"]}
     ]
   }
   ```
 
-- `prompt.md`: the slash command and the pasted ticket. It also states the run conditions: no tracker, a local `origin`, no PR or CI, and nobody to answer questions, so the agent decides and records its reasoning instead of stopping to ask.
-- `graders/`: hidden tests. Grade against the ticket's own acceptance criteria, not the merged fix's wider choices. Check that a grader fails on the base commit and passes on the real fix before you trust it.
+  `dimension` is `functional` (the default), `acceptance`, `regression`, `maintainability` or `verification`. `required` defaults to true and decides whether the run is a success. A grader command can also write `{"items": {"<criterion>": true, …}}` to `$KS_GRADE_OUT`, which gives partial credit per acceptance criterion in one command. Existing case files work unchanged.
 
-**Picking a ticket.** A good case is a done ticket whose fix is one commit or PR in a local repo, that builds and tests in a few minutes, and whose acceptance criteria can be checked mechanically.
+- `prompt.md`: the slash command and the pasted ticket. It also states the run conditions: no tracker, a local `origin`, no PR or CI, and nobody to answer questions, so the agent decides and records its reasoning instead of stopping to ask.
+- `graders/`: hidden tests. Grade against the ticket's own acceptance criteria, not the merged fix's wider choices. Run `--check-case` before you trust them: they must fail on the base commit and pass on the real fix.
+
+**Picking a ticket.** A good case is a done ticket whose fix is one commit or PR in a local repo, that builds and tests in a few minutes, and whose acceptance criteria can be checked mechanically. For questions about quality, prefer tickets that the current skill sometimes gets wrong.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s evals/tests
+```
+
+They need git and the full history (the variants are pinned commits), but no API access: `tests/fake_claude.py` stands in for the agent.

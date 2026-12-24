@@ -1,0 +1,16 @@
+{
+  "name": "independent-review",
+  "question": "Do fresh-context reviewers improve the result enough to justify their cost?",
+  "variants": ["outcome-oriented", "self-review"],
+  "runs": 8,
+  "seed": 1,
+  "margins": {"success_pp": 10, "cost_pct": 10, "time_pct": 10},
+  "comparisons": [
+    {
+      "name": "Removing independent reviewers",
+      "treatment": ["self-review"],
+      "control": ["outcome-oriented"],
+      "uptake": "reviewers"
+    }
+  ]
+}
