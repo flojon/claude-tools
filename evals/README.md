@@ -10,7 +10,7 @@ python3 evals/run_eval.py --experiment evals/experiments/adaptive-2x2.json \
   --case EXAMPLE-123 --case EXAMPLE-456 --model <model> --dry-run # run order and budget ceiling
 ```
 
-Drop `--dry-run` to start it. If it is interrupted, or stops after three infrastructure failures in a row, continue with `--resume evals/results/<timestamp>`.
+Drop `--dry-run` to start it. If it is interrupted, or stops because of a usage limit or three infrastructure failures in a row, continue with `--resume evals/results/<timestamp>`.
 
 To compare two versions of the skills without an experiment file:
 
@@ -94,8 +94,10 @@ Runs come in randomized blocks: each ticket and repetition runs every variant on
 |---|---|---|
 | `success` | every required grader passed | yes |
 | `agent_failure` | a required grader failed, no commit, or the time or budget limit was hit | yes |
-| `infra_failure` | API error, crash, fixture failure, variant not loaded | no; kept, listed, and rerun (`--retry-infra`, default once) |
+| `infra_failure` | API error, usage limit, crash, fixture failure, variant not loaded | no; kept, listed, and rerun (`--retry-infra`, default once) |
 | `inconclusive` | a required grader timed out or couldn't start, or an unexplained error | no; kept and listed |
+
+A usage limit stops the experiment at once, also when only a subagent hit it: that run didn't work as its variant prescribes. Resume once the limit has reset, and the run is repeated. Runs covered by usage credits count as normal.
 
 **Behaviour**, computed by `measure.py` with no model involved:
 

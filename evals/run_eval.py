@@ -270,12 +270,44 @@ def keep_session(run_dir: Path, work: Path):
         shutil.rmtree(found.parent, ignore_errors=True)
 
 
+_LIMIT_TEXT = re.compile(r"You['’]ve (?:hit|reached) your\b.*\b(?:limit|budget)|You['’]re out of (?:usage credits|extra usage)"
+                         r"|org is out of usage|Usage credits ran out|Credit balance (?:is )?too low|spend limit reached", re.I)
+
+
+def blocked_by_plan(ev: dict, agent_ids: set) -> str | None:
+    """The message if this event shows a request refused by the plan's usage limit, else None.
+
+    Text only counts where Claude Code writes its own errors, so an agent that merely
+    reads or writes about limits isn't mistaken for one that hit them.
+    """
+    if ev.get("type") == "rate_limit_event":
+        info = ev.get("rate_limit_info") or {}
+        on_credits = info.get("isUsingOverage") or info.get("overageStatus") in ("allowed", "allowed_warning")
+        if info.get("status") == "rejected" and not on_credits:
+            resets = info.get("resetsAt")
+            return str(info.get("rateLimitType", "limit")) + (f" · resets {dt.datetime.fromtimestamp(resets):%Y-%m-%d %H:%M}" if resets else "")
+    elif ev.get("type") == "result":
+        text = str(ev.get("result") or "")
+        if ev.get("is_error") and _LIMIT_TEXT.search(text):
+            return text[:200]
+    elif ev.get("type") == "user":
+        for block in ev.get("message", {}).get("content", []) or []:
+            if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("tool_use_id") in agent_ids:
+                content = block.get("content")
+                text = content if isinstance(content, str) else " ".join(str(c.get("text", "")) for c in content or [] if isinstance(c, dict))
+                if text.startswith("Agent terminated early due to an API error") and _LIMIT_TEXT.search(text):
+                    return text[:200]
+    return None
+
+
 def summarize_transcript(path: Path, wall: float, timed_out: bool, plugin_dir: Path | None = None) -> dict:
     init = {}
     agents = skills = tool_calls = denied = 0
     review_ids = set()      # Agent/Task dispatches that look like a review
     returned = set()        # tool_use ids whose result came back without error
     result = {}
+    agent_ids = set()
+    usage_limit = None
     stray = []             # output that isn't an event: usually why claude couldn't start
     for line in path.read_text(errors="replace").splitlines():
         try:
@@ -283,12 +315,14 @@ def summarize_transcript(path: Path, wall: float, timed_out: bool, plugin_dir: P
         except json.JSONDecodeError:
             stray.append(line)
             continue
+        usage_limit = blocked_by_plan(ev, agent_ids) or usage_limit
         if ev.get("type") == "assistant":
             for block in ev.get("message", {}).get("content", []) or []:
                 if isinstance(block, dict) and block.get("type") == "tool_use":
                     tool_calls += 1
                     if block.get("name") in ("Agent", "Task"):
                         agents += 1
+                        agent_ids.add(block.get("id"))
                         inp = block.get("input") or {}
                         if re.search(r"review", f'{inp.get("description", "")} {inp.get("prompt", "")[:400]}', re.I):
                             review_ids.add(block.get("id"))
@@ -329,6 +363,7 @@ def summarize_transcript(path: Path, wall: float, timed_out: bool, plugin_dir: P
         "claude_version": init.get("claude_code_version"),
         "other_plugins": sorted(f'{p.get("name")}@{p.get("version", "?")}' for p in init.get("plugins") or [] if p.get("name") != "ks"),
         "api_error_status": result.get("api_error_status"),
+        "usage_limit": usage_limit,
         "finished": bool(result) and not timed_out and not result.get("is_error"),
         "api_error": result.get("terminal_reason") == "api_error",
         "timed_out": timed_out,
@@ -443,6 +478,8 @@ def classify(rec: dict) -> dict:
         return {"class": "infra_failure", "reason": f'harness: {rec["harness_error"]}'}
     if a["variant_loaded"] is False:
         return {"class": "infra_failure", "reason": ". ".join(["the variant under test was not the (only) ks plugin loaded", *a["plugin_errors"]])}
+    if a["usage_limit"]:  # before the time limit: a run may have spent its time waiting for a reset
+        return {"class": "infra_failure", "reason": f'usage limit: {a["usage_limit"]}'}
     if a["timed_out"]:
         return {"class": "agent_failure", "reason": "hit the time limit"}
     if a["stop_subtype"] == "error_max_budget_usd":
@@ -451,6 +488,8 @@ def classify(rec: dict) -> dict:
         return {"class": "infra_failure", "reason": f'API error {a["api_error_status"] or ""}'.strip()}
     if not a["has_result"]:
         return {"class": "infra_failure", "reason": f'claude ended without a result (exit {a["exit_code"]}) {a["stray_output"]}'.strip()}
+    if a["is_error"] and a["stop_subtype"] == "success":  # how `claude -p` reports an API error that ended the run
+        return {"class": "infra_failure", "reason": f'claude reported an error: {a["final_message"][:200]}'}
     if a["is_error"]:
         return {"class": "inconclusive", "reason": f'claude reported an error: {a["stop_subtype"]}'}
     if not g["result_commit"]:
@@ -600,7 +639,8 @@ def check_case(name: str, args) -> bool:
     for p in problems:
         print(f"  PROBLEM: {p}")
     shutil.rmtree(work, ignore_errors=True)
-    shutil.rmtree(out / "origin.git", ignore_errors=True)
+    for leftover in ("origin.git", *(ref["name"] for ref in case.get("reference_repos", []))):
+        shutil.rmtree(out / leftover, ignore_errors=True)
     print(f"  logs: {out}")
     return not problems
 
@@ -692,6 +732,9 @@ def run_experiment(out_dir: Path, m: dict, args) -> bool:
             in_a_row = in_a_row + 1 if rec["outcome"]["class"] == "infra_failure" else 0
             write_summary(results, out_dir)
             report.write_report(out_dir)
+            if agent.get("usage_limit"):  # every further run would fail the same way
+                print(f"\nStopped: usage limit ({agent['usage_limit']}). Once it has reset: --resume {out_dir}")
+                return False
             if in_a_row >= 3:
                 print(f"\nStopped: 3 infrastructure failures in a row. Fix the cause, then: --resume {out_dir}")
                 return False

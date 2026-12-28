@@ -96,6 +96,37 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("API error 529", (self.out / "report.md").read_text())
         self.assertIn("Not counted above", (self.out / "summary.md").read_text())
 
+    def test_usage_limit_stops_at_once_and_resume_finishes(self):
+        r = self.run_eval("--variant", "outcome-oriented", "--runs", "3", plan={"default": "limit"})
+        self.assertEqual((r.returncode, self.outcomes()), (1, ["infra_failure"]))  # no retry, no further runs
+        self.assertIn("usage limit", self.results[0]["outcome"]["reason"])
+        self.assertIn("resets 3:45pm", r.stdout)
+        self.assertIn(f"--resume {self.out}", r.stdout)
+        r = self.run_eval("--resume", str(self.out))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.outcomes(), ["infra_failure"] + ["success"] * 3)
+
+    def test_usage_limit_is_seen_when_the_run_carries_on(self):
+        # The final commit would pass, but a blocked reviewer means the variant didn't run as designed.
+        for mode in ("limit-event", "limit-in-subagent"):
+            with self.subTest(mode):
+                r = self.run_eval("--variant", "outcome-oriented", plan={"default": mode})
+                self.assertEqual((r.returncode, self.outcomes()), (1, ["infra_failure"]))
+                self.assertIn("usage limit", self.results[0]["outcome"]["reason"])
+            time.sleep(1)
+
+    def test_no_usage_limit_when_credits_cover_it_or_the_agent_only_mentions_one(self):
+        for mode in ("limit-on-credits", "talks-about-limits"):
+            with self.subTest(mode):
+                self.run_eval("--variant", "outcome-oriented", plan={"default": mode})
+                self.assertEqual(self.outcomes(), ["success"])
+            time.sleep(1)
+
+    def test_api_error_without_a_status_is_infrastructure(self):
+        self.run_eval("--variant", "outcome-oriented", "--retry-infra", "0", plan={"default": "signed-out"})
+        self.assertEqual(self.outcomes(), ["infra_failure"])
+        self.assertIn("Not logged in", self.results[0]["outcome"]["reason"])
+
     def test_wrong_answer_and_unloaded_variant_are_told_apart(self):
         self.run_eval("--variant", "outcome-oriented", plan={"default": "wrong"})
         self.assertEqual(self.results[0]["outcome"], {"class": "agent_failure", "reason": "failed criteria"})
@@ -130,7 +161,9 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("toy", self.run_eval("--resume", str(self.out)).stderr)
 
     def test_check_case(self):
+        self.write_case(reference_repos=[{"name": "ref", "repo": str(self.t / "repo"), "commit": self.base}])
         self.assertEqual(self.run_eval("--check-case").returncode, 0)
+        self.assertEqual([p.name for p in (self.t / "out").glob("check-*/*") if p.is_dir()], [])  # only logs are left
         self.write_case(graders=[{"name": "always", "run": "true"}])
         time.sleep(1)  # output directories are named to the second
         r = self.run_eval("--check-case")

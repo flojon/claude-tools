@@ -40,6 +40,23 @@ emit(type="system", subtype="init", claude_code_version="0.0.0",
 if mode == "api-error" or (mode == "api-error-once" and n == 1):
     emit(type="result", subtype="success", is_error=True, api_error_status=529, terminal_reason="api_error", num_turns=1)
     sys.exit(1)
+LIMIT = "You've hit your session limit · resets 3:45pm"
+if mode == "limit" or (mode == "limit-once" and n == 1):  # as documented for `claude -p`: no status, subtype still "success"
+    emit(type="result", subtype="success", is_error=True, num_turns=1, result=LIMIT)
+    sys.exit(1)
+if mode == "signed-out":
+    emit(type="result", subtype="success", is_error=True, num_turns=1, result="Not logged in · Please run /login")
+    sys.exit(1)
+if mode in ("limit-event", "limit-on-credits"):
+    emit(type="rate_limit_event", rate_limit_info={"status": "rejected", "rateLimitType": "five_hour", "resetsAt": 1800000000,
+                                                   "isUsingOverage": mode == "limit-on-credits"})
+if mode == "limit-in-subagent":
+    emit(type="assistant", message={"content": [{"type": "tool_use", "id": "a1", "name": "Agent", "input": {"description": "Review"}}]})
+    emit(type="user", message={"content": [{"type": "tool_result", "tool_use_id": "a1", "is_error": True, "content": [
+        {"type": "text", "text": f"Agent terminated early due to an API error: {LIMIT}"}]}]})
+if mode == "talks-about-limits":
+    emit(type="assistant", message={"content": [{"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "cat notes"}}]})
+    emit(type="user", message={"content": [{"type": "tool_result", "tool_use_id": "b1", "content": LIMIT}]})
 if mode == "crash":
     sys.exit(1)
 if mode == "hang":
@@ -86,4 +103,5 @@ if mode == "review-fixes":
     rec(main, "user", [{"type": "tool_result", "tool_use_id": "e2", "content": "ok"}])
 cost = {"no-review": 1.0}.get(mode, 2.0)
 usage = {"inputTokens": 40, "outputTokens": 200 if mode == "no-review" else 300, "costUSD": cost}
-emit(type="result", subtype="success", is_error=False, num_turns=3, total_cost_usd=cost, modelUsage={"m": usage}, result="done")
+emit(type="result", subtype="success", is_error=False, num_turns=3, total_cost_usd=cost, modelUsage={"m": usage},
+     result=LIMIT if mode == "talks-about-limits" else "done")
