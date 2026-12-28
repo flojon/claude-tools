@@ -85,8 +85,13 @@ def _ts(ev) -> float | None:
         return None
 
 
+def _lines(path: Path) -> list[str]:
+    """Not splitlines(): that also splits on U+2028 and U+0085, which JSON strings may contain as they are."""
+    return [ln for ln in path.read_text(errors="replace").split("\n") if ln.strip()]
+
+
 def _events(path: Path):
-    for line in path.read_text(errors="replace").splitlines():
+    for line in _lines(path):
         try:
             ev = json.loads(line)
         except json.JSONDecodeError:
@@ -134,7 +139,7 @@ def load_agents(run_dir: Path) -> tuple[dict[str, Agent], str]:
                 _feed(agents["main"], ev, calls)
         for f in sorted(session.glob("subagents/agent-*.jsonl")):
             meta_file = f.with_name(f.stem + ".meta.json")
-            meta = json.loads(meta_file.read_text()) if meta_file.exists() else {}
+            meta = next(_events(meta_file), {}) if meta_file.exists() else {}  # half written if the run was killed
             key = meta.get("toolUseId") or f.stem
             a = agents.setdefault(key, Agent(key, dispatch=key, description=meta.get("description", "")))
             for ev in _events(f):
@@ -296,6 +301,24 @@ def _repeats(agents: dict[str, Agent]) -> tuple[int, int]:
 
 
 # ------------------------------------------------------------------ the whole run
+
+def safe_measure(run_dir: Path, result_event: dict | None = None) -> dict:
+    """measure(), but an unforeseen record loses the measurements, not the run they belong to."""
+    try:
+        return measure(run_dir, result_event)
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {str(e)[:500]}"}
+
+
+def session_tokens(run_dir: Path) -> dict | None:
+    """Token totals from the session files, for a run whose CLI was killed before it reported them."""
+    if not (run_dir / "session/main.jsonl").exists():
+        return None
+    usage = [u for a in load_agents(run_dir)[0].values() for u in a.usage.values()]
+    return {ours: sum(u.get(theirs) or 0 for u in usage) for ours, theirs in (
+        ("input", "input_tokens"), ("output", "output_tokens"),
+        ("cache_read", "cache_read_input_tokens"), ("cache_write", "cache_creation_input_tokens"))} if usage else None
+
 
 def measure(run_dir: Path, result_event: dict | None = None) -> dict:
     agents, source = load_agents(run_dir)

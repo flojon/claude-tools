@@ -81,7 +81,11 @@ class EndToEnd(unittest.TestCase):
         for run in (first, second):
             self.assertNotRegex(run["cwd"] + run["plugin"], "outcome-oriented|baseline")
             self.assertEqual(run["tokens"], [])
+            self.assertEqual(run["autoupdate_off"], "1")
+            self.assertIn(run["tmp"], run["settings"]["sandbox"]["filesystem"]["allowWrite"])
+            self.assertFalse(Path(run["tmp"]).exists())  # its scratchpad would give the next run the solution
             deny = run["settings"]["sandbox"]["filesystem"]["denyRead"]
+            self.assertFalse(any(Path(run["tmp"]).is_relative_to(d) for d in deny))
             for hidden in (self.case, self.t / "repo", self.out / "manifest.json"):
                 self.assertTrue(any(hidden.is_relative_to(d) for d in deny), hidden)
             self.assertIn(f"Read(/{self.case.parent}/**)", run["settings"]["permissions"]["deny"])
@@ -89,6 +93,35 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(run["seen"], [])  # no transcript of an earlier run left behind
             self.assertFalse(Path(run["cwd"]).exists())
         self.assertEqual(*(r["settings"]["permissions"]["deny"] for r in (first, second)))
+        self.assertNotEqual(first["tmp"], second["tmp"])
+
+    def test_checkouts_left_by_other_runs_are_hidden(self):
+        self.run_eval("--variant", "outcome-oriented", "--runs", "2", "--keep")
+        first, second = map(json.loads, (self.t / "plan.json.settings").read_text().splitlines())
+        self.assertTrue(Path(first["cwd"]).exists())
+        self.assertIn(str(Path(first["cwd"]).parent), second["settings"]["sandbox"]["filesystem"]["denyRead"])
+
+    def test_podman_only_where_the_case_asks_for_it(self):
+        for extra in ({}, {"podman": True}):
+            self.write_case(**extra)
+            self.run_eval("--variant", "outcome-oriented")
+            run = json.loads((self.t / "plan.json.settings").read_text().splitlines()[-1])
+            self.assertEqual("podman *" in run["settings"]["sandbox"]["excludedCommands"], bool(extra))
+            self.assertEqual("Bash(podman:*)" in run["argv"], bool(extra))
+            time.sleep(1)
+
+    def test_odd_records_do_not_cost_the_run(self):
+        self.run_eval("--variant", "outcome-oriented", plan={"default": "odd-records"})
+        self.assertEqual(self.outcomes(), ["success"])
+        self.assertEqual(self.results[0]["agent"]["behaviour"]["reviewers"], 1)
+
+    def test_cli_upgrade_during_an_experiment_stops_it(self):
+        r = self.run_eval("--variant", "outcome-oriented", "--runs", "3", plan={"default": "updated-meanwhile"})
+        self.assertEqual((r.returncode, self.outcomes()), (1, ["success"]))
+        self.assertIn("0.0.0 (fake) → 0.0.1 (fake)", r.stdout)
+        (self.t / "plan.json.version").write_text("0.0.0")
+        r = self.run_eval("--resume", str(self.out))
+        self.assertEqual((r.returncode, self.outcomes()), (0, ["success"] * 3), r.stderr)
 
     def test_infrastructure_failure_is_kept_and_replaced(self):
         self.run_eval("--variant", "outcome-oriented", plan={"default": "api-error-once"})
@@ -149,9 +182,22 @@ class EndToEnd(unittest.TestCase):
         if Path("/proc").is_dir():
             self.assertTrue(not stat.exists() or stat.read_text().split()[2] == "Z")
 
+    def test_a_timed_out_run_has_tokens_but_no_known_cost(self):
+        self.write_case(timeout_minutes=0.08)
+        self.run_eval("--variant", "outcome-oriented", plan={"default": "hang-after-work"})
+        a = self.results[0]["agent"]
+        self.assertEqual((a["cost_usd"], a["tokens"]["output"], a["tokens"]["input"]), (None, 300, 30))
+        self.assertIn("no known cost: outcome-oriented 1", (self.out / "report.md").read_text())
+        self.results = None
+        self.write_case(timeout_minutes=0.03)
+        time.sleep(1)
+        self.run_eval("--variant", "outcome-oriented", plan={"default": "hang"})  # killed before it wrote any session file
+        self.assertIsNone(self.results[0]["agent"]["tokens"])
+        self.assertRegex((self.out / "summary.md").read_text(), r"\| None \| None \| None \|")
+
     def test_outage_stops_and_resume_finishes(self):
         r = self.run_eval("--variant", "outcome-oriented", "--runs", "2", plan={"default": "crash"})
-        self.assertEqual((r.returncode, self.outcomes()), (1, ["infra_failure"] * 3))
+        self.assertEqual((r.returncode, self.outcomes()), (1, ["infra_failure"] * 3), r.stdout + r.stderr)
         (self.out / "run-004").mkdir()  # as left by a killed harness
         r = self.run_eval("--resume", str(self.out))
         self.assertEqual(r.returncode, 0, r.stderr)

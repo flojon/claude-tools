@@ -23,6 +23,7 @@ real ticket and its graders are usually internal. See evals/README.md.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import fnmatch
 import hashlib
@@ -52,7 +53,7 @@ TOKEN_VARS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN")
 # cost the agent a denied call and a retry, which skews cost and turn counts.
 ALLOWED_TOOLS = [
     "Read", "Edit", "Write", "Glob", "Grep", "Agent", "Task", "Skill", "TodoWrite",
-    "Bash(git:*)", "Bash(/usr/bin/git:*)", "Bash(dotnet:*)", "Bash(gh:*)", "Bash(podman:*)",
+    "Bash(git:*)", "Bash(/usr/bin/git:*)", "Bash(dotnet:*)", "Bash(gh:*)",
     "Bash(ls:*)", "Bash(cat:*)", "Bash(head:*)", "Bash(tail:*)", "Bash(grep:*)", "Bash(find:*)",
     "Bash(wc:*)", "Bash(sed:*)", "Bash(awk:*)", "Bash(tr:*)", "Bash(cut:*)", "Bash(uniq:*)",
     "Bash(sort:*)", "Bash(diff:*)", "Bash(od:*)", "Bash(xargs:*)", "Bash(tee:*)", "Bash(jq:*)",
@@ -149,22 +150,43 @@ def slug(path: Path) -> str:
     return re.sub(r"[^A-Za-z0-9]", "-", str(path))
 
 
-def hidden_paths(case: dict, case_dir: Path, out_dir: Path, area: Path) -> list[str]:
-    """What the agent must not read: the graders, the repos holding the real fix, and all results.
+AREA_PREFIX = "run-"  # names each run's directory under --work-dir
+
+
+def shared_dirs() -> set[Path]:
+    """Directories the agent needs, or that hold much besides ours: never hidden whole."""
+    return {Path(p).resolve() for p in (tempfile.gettempdir(), "/tmp", "/var/tmp", Path.home(), "/")}
+
+
+def claude_tmp() -> Path:
+    """Where Claude Code keeps scratchpads by default, those of earlier work on the same ticket included."""
+    return Path(os.environ.get("CLAUDE_CODE_TMPDIR") or "/tmp") / f"claude-{os.getuid()}"
+
+
+def hidden_paths(case: dict, case_dir: Path, out_dir: Path, area: Path, tmp: Path) -> list[str]:
+    """What the agent must not read: the graders, the repos holding the real fix, all results, and what other runs left.
 
     Claude Code tells the agent which paths are denied. So this names directories,
     not files, and is the same for every run of a case: a list that grew with each
-    run would add tokens to later ones.
+    run would add tokens to later ones. Only checkouts kept with --keep, or left by
+    a killed harness, are named one by one.
     """
-    paths = [d if area.is_relative_to(d.parent.resolve()) else d.parent for d in (case_dir, out_dir)]
+    shared = shared_dirs()
+    hide_parent = lambda d: d.parent.resolve() not in shared and not area.is_relative_to(d.parent.resolve())
+    paths = [d.parent if hide_parent(d) else d for d in (case_dir, out_dir)]
+    if not hide_parent(out_dir):
+        paths += [m.parent for m in out_dir.parent.glob("*/manifest.json")]
+    paths += [d for d in area.parent.glob(AREA_PREFIX + "*") if d != area]
+    if claude_tmp().is_dir() and not area.is_relative_to(claude_tmp().resolve()):
+        paths.append(claude_tmp())
     paths += [Path(r["repo"]).expanduser() for r in [case, *case.get("reference_repos", [])]]
     hidden = sorted({str(p.resolve()) for p in paths})
-    if any(area.is_relative_to(p) for p in hidden):
-        raise RuntimeError(f"--work-dir ({area.parent}) is inside a directory that must be hidden from the agent")
+    if any(mine.is_relative_to(p) for p in hidden for mine in (area, tmp)):
+        raise RuntimeError(f"--work-dir ({area.parent}) or the temp directory ({tmp}) is inside a directory that must be hidden from the agent")
     return hidden
 
 
-def run_settings(area: Path, case: dict | None = None, deny_read: list[str] = ()) -> dict:
+def run_settings(area: Path, tmp: Path, case: dict, deny_read: list[str] = ()) -> dict:
     """Settings for the agent under test.
 
     Bash runs in Claude Code's sandbox (bubblewrap on Linux) with prompts
@@ -172,10 +194,9 @@ def run_settings(area: Path, case: dict | None = None, deny_read: list[str] = ()
     the build caches below, and network to NETWORK_ALLOWED. Without it, any
     command with $(...) or $VAR needs approval no allowlist can give, and a
     headless run can only be denied. `deny_read` is closed to Bash and to the
-    file tools.
+    file tools, except through podman: see "podman" in evals/README.md.
     """
     home = Path.home()
-    case = case or {}
     extra_write = [str(Path(p).expanduser()) for p in case.get("sandbox_allow_write", [])]
     return {
         "enabledPlugins": {i: False for i in INSTALLED_PLUGIN_IDS},
@@ -184,10 +205,12 @@ def run_settings(area: Path, case: dict | None = None, deny_read: list[str] = ()
             "enabled": True,
             "autoAllowBashIfSandboxed": True,
             "allowUnsandboxedCommands": False,
-            # podman cannot run inside bubblewrap; it still needs its allowlist entry.
-            "excludedCommands": ["podman *"],
+            # podman cannot run inside bubblewrap. Outside it, a container can mount
+            # whatever the user can read, so only cases that ask for podman get it.
+            "excludedCommands": ["podman *"] if case.get("podman") else [],
             "filesystem": {"denyRead": list(deny_read), "allowWrite": [
                 str(area),  # the bare origin the agent pushes to
+                str(tmp),
                 str(home / ".nuget"), str(home / ".local/share/NuGet"), str(home / ".dotnet"),
                 *extra_write,
             ]},
@@ -209,7 +232,7 @@ def stop_group(proc: subprocess.Popen):
     proc.wait()
 
 
-def run_agent(case: dict, case_dir: Path, plugin_dir: Path, work: Path, run_dir: Path, args) -> dict:
+def run_agent(case: dict, case_dir: Path, plugin_dir: Path, work: Path, tmp: Path, run_dir: Path, args) -> dict:
     area = work.parent
     # The agent gets its own copy of the skill; the experiment's copies sit among the results, which it can't read.
     plugin_dir = Path(shutil.copytree(plugin_dir, area / "plugin"))
@@ -218,17 +241,19 @@ def run_agent(case: dict, case_dir: Path, plugin_dir: Path, work: Path, run_dir:
     gh_cfg.mkdir()
     env = clean_env()
     env["GH_CONFIG_DIR"] = str(gh_cfg)  # gh is unauthenticated inside the run
+    env["CLAUDE_CODE_TMPDIR"] = str(tmp)  # its scratchpad goes when the run ends, so the next run can't find the solution there
+    env["DISABLE_AUTOUPDATER"] = "1"
     cmd = [args.claude, "-p", prompt,
            "--output-format", "stream-json", "--verbose",
            "--plugin-dir", str(plugin_dir),
            "--add-dir", str(plugin_dir),  # agents read the skill files they run
            *[a for ref in case.get("reference_repos", []) for a in ("--add-dir", str(area / ref["name"]))],
-           "--settings", json.dumps(run_settings(area, case, hidden_paths(case, case_dir, run_dir.parent, area))),
+           "--settings", json.dumps(run_settings(area, tmp, case, hidden_paths(case, case_dir, run_dir.parent, area, tmp))),
            "--strict-mcp-config", "--mcp-config", json.dumps({"mcpServers": {}}),
            # No permission bypass: edits are accepted, Bash runs in the sandbox
            # (auto-allowed there), and anything else must match the allowlist.
            "--permission-mode", "acceptEdits",
-           "--allowedTools", *ALLOWED_TOOLS, *case.get("extra_allowed_tools", []),
+           "--allowedTools", *ALLOWED_TOOLS, *(["Bash(podman:*)"] if case.get("podman") else []), *case.get("extra_allowed_tools", []),
            "--max-budget-usd", str(case.get("max_budget_usd", args.max_budget_usd))]
     if args.model:
         cmd += ["--model", args.model]
@@ -309,10 +334,12 @@ def summarize_transcript(path: Path, wall: float, timed_out: bool, plugin_dir: P
     agent_ids = set()
     usage_limit = None
     stray = []             # output that isn't an event: usually why claude couldn't start
-    for line in path.read_text(errors="replace").splitlines():
+    for line in measure._lines(path):
         try:
             ev = json.loads(line)
         except json.JSONDecodeError:
+            ev = None
+        if not isinstance(ev, dict):
             stray.append(line)
             continue
         usage_limit = blocked_by_plan(ev, agent_ids) or usage_limit
@@ -349,6 +376,8 @@ def summarize_transcript(path: Path, wall: float, timed_out: bool, plugin_dir: P
         tokens = {"input": u.get("input_tokens", 0), "output": u.get("output_tokens", 0),
                   "cache_read": u.get("cache_read_input_tokens", 0),
                   "cache_write": u.get("cache_creation_input_tokens", 0)}
+    if not result:  # killed, so the CLI never reported its totals: take what the session files show, or say unknown
+        tokens = measure.session_tokens(path.parent)
     # The treatment check: was the variant under test the ks plugin that loaded, and the only one?
     loaded = [p.get("path") for p in init.get("plugins") or [] if p.get("name") == "ks"]
     variant_loaded = None
@@ -381,7 +410,7 @@ def summarize_transcript(path: Path, wall: float, timed_out: bool, plugin_dir: P
         "permission_denials": denied,
         "tokens": tokens,
         "final_message": (result.get("result") or "")[-4000:],
-        "behaviour": measure.measure(path.parent, result),
+        "behaviour": measure.safe_measure(path.parent, result),
     }
 
 
@@ -401,18 +430,16 @@ def grade_commit(case: dict, case_dir: Path, work: Path, run_dir: Path, base: st
     """Run the case's graders on one commit. `tag` keeps a second grading's logs apart."""
     gdir = run_dir / f"grade{tag}"
     sh(["git", "-C", str(work), "worktree", "add", "-q", "--detach", str(gdir), sha])
-    numstat = [ln.split("\t") for ln in sh(["git", "-C", str(work), "diff", "--numstat", "--no-renames",
-                                            f"{base}..{sha}"]).stdout.splitlines()]
+    # -z: without it, git quotes and escapes names that aren't ASCII.
+    numstat = [ln.split("\t", 2) for ln in sh(["git", "-C", str(work), "diff", "--numstat", "--no-renames", "-z",
+                                               f"{base}..{sha}"]).stdout.split("\0") if ln]
     files = [f for _, _, f in numstat]
     graders, details = {}, {}
     for g in case.get("graders", []):
         name, d = g["name"], {"dimension": g.get("dimension", "functional"), "required": g.get("required", True)}
-        for rel_src, rel_dst in (g.get("copy") or {}).items():
-            dst = gdir / rel_dst
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy(case_dir / rel_src, dst)
         if "run" in g:
-            d |= run_grader(g, gdir, run_dir, run_dir / f"grade{tag}-{name}.log")
+            with copied_in(g.get("copy") or {}, case_dir, gdir):
+                d |= run_grader(g, gdir, run_dir, run_dir / f"grade{tag}-{name}.log")
         elif "changed_path_matches" in g:
             d["status"] = "pass" if any(fnmatch.fnmatch(f, g["changed_path_matches"]) for f in files) else "fail"
         elif "changed_paths_within" in g:
@@ -434,6 +461,26 @@ def grade_commit(case: dict, case_dir: Path, work: Path, run_dir: Path, base: st
         "passed_required": bool(graders) and all(graders[n] for n, d in details.items() if d["required"]),
         "grader_errors": [n for n, d in details.items() if d["status"] == "error"],
     }
+
+
+@contextlib.contextmanager
+def copied_in(files: dict, case_dir: Path, gdir: Path):
+    """The grader's hidden files, in place only while it runs, so that the next one's suite doesn't include them."""
+    with tempfile.TemporaryDirectory() as t:
+        saved = {}
+        for i, (rel_src, rel_dst) in enumerate(files.items()):
+            dst = gdir / rel_dst
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            saved[dst] = shutil.copy(dst, Path(t) / str(i)) if dst.exists() else None
+            shutil.copy(case_dir / rel_src, dst)
+        try:
+            yield
+        finally:
+            for dst, original in saved.items():
+                if original:
+                    shutil.copy(original, dst)  # with a new timestamp, so incremental builds notice
+                else:
+                    dst.unlink(missing_ok=True)
 
 
 def run_grader(g: dict, gdir: Path, run_dir: Path, log: Path) -> dict:
@@ -517,14 +564,14 @@ def write_summary(results: list[dict], out_dir: Path) -> str:
     keys = sorted({(r["case"], r["variant"]) for r in results})
     for case, variant in keys:
         rs = [r for r in results if r["case"] == case and r["variant"] == variant]
-        tot = [sum(r["agent"]["tokens"].values()) for r in rs]
+        tokens = [r["agent"]["tokens"] for r in rs if r["agent"]["tokens"]]  # None: unknown, not zero
         rows.append("| " + " | ".join(str(x) for x in [
             case, variant, len(rs),
             mean([r["grade"]["score"] for r in rs]),
             f'{sum(r["agent"]["finished"] for r in rs)}/{len(rs)}',
             mean([r["agent"]["cost_usd"] for r in rs]),
-            mean([r["agent"]["tokens"]["output"] for r in rs]),
-            mean(tot),
+            mean([t["output"] for t in tokens]),
+            mean([sum(t.values()) for t in tokens]),
             mean([r["agent"]["wall_minutes"] for r in rs]),
             mean([r["agent"]["turns"] for r in rs]),
             mean([r["agent"]["agent_dispatches"] for r in rs]),
@@ -575,27 +622,33 @@ def make_plan(cases: list[str], labels: list[str], runs: int, seed: int) -> list
     return plan
 
 
-def one_run(slot: dict, case_dir: Path, case: dict, base: str, plugin_dir: Path, run_dir: Path, args, attempt: int) -> dict:
+def one_run(slot: dict, case_dir: Path, case: dict, base: str, plugin_dir: Path, run_dir: Path, args, attempt: int, cli: str) -> dict:
     rec = {**slot, "attempt": attempt, "dir": run_dir.name, "started": dt.datetime.now().isoformat(timespec="seconds")}
     run_dir.mkdir()
     # A neutral place outside the results: the agent sees these paths, so they carry
     # no variant name, and one rule can hide everything else.
     Path(args.work_dir).expanduser().mkdir(parents=True, exist_ok=True)
-    area = Path(tempfile.mkdtemp(dir=Path(args.work_dir).expanduser())).resolve()
+    area = Path(tempfile.mkdtemp(prefix=AREA_PREFIX, dir=Path(args.work_dir).expanduser())).resolve()
+    # Kept short and apart from the checkout: sockets go here, and their paths may have about 100 characters.
+    tmp = Path(tempfile.mkdtemp(prefix="ks-", dir="/tmp" if Path("/tmp").is_dir() else None)).resolve()
     try:
         work = build_fixture(case, area)
-        rec["agent"] = run_agent(case, case_dir, plugin_dir, work, run_dir, args)
+        rec["agent"] = run_agent(case, case_dir, plugin_dir, work, tmp, run_dir, args)
+        if rec["agent"]["claude_version"] not in (None, cli.split()[0]):
+            raise RuntimeError(f'Claude Code {rec["agent"]["claude_version"]} ran, but this experiment uses {cli}')
         rec["grade"] = g = grade(case, case_dir, work, run_dir, base)
-        at = rec["agent"]["behaviour"]["first_review_at"]
+        at = rec["agent"]["behaviour"].get("first_review_at")
         if at and g["result_commit"] and not args.no_checkpoint:
             rec["pre_review_grade"] = grade_checkpoint(case, case_dir, work, run_dir, base, at, g)
     except Exception as e:  # recorded and classified below, so one bad run can't end the experiment
         rec["harness_error"] = f"{type(e).__name__}: {str(e)[:1500]}"
+    finally:  # also on Ctrl-C: what is left here would show a later run the solution
+        shutil.rmtree(tmp, ignore_errors=True)
+        if not args.keep:
+            shutil.rmtree(area, ignore_errors=True)
     rec["outcome"] = classify(rec)
     if args.keep:
         rec["fixture"] = str(area)
-    else:
-        shutil.rmtree(area, ignore_errors=True)
     (run_dir / "result.json").write_text(json.dumps(rec, indent=2))
     return rec
 
@@ -652,6 +705,10 @@ def dir_hash(d: Path) -> str:
     return h.hexdigest()[:12]
 
 
+def cli_version(args) -> str:
+    return sh([args.claude, "--version"]).stdout.strip()
+
+
 def start_experiment(args, spec: dict) -> tuple[Path, dict]:
     out_dir = Path(args.out).expanduser().resolve() / dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     out_dir.mkdir(parents=True)
@@ -679,7 +736,7 @@ def start_experiment(args, spec: dict) -> tuple[Path, dict]:
         "seed": args.seed, "runs": args.runs, "model": args.model, "effort": args.effort,
         "max_budget_usd": args.max_budget_usd, "checkpoint_grading": not args.no_checkpoint,
         "retry_infra": args.retry_infra, "margins": spec.get("margins", {}),
-        "claude_version": sh([args.claude, "--version"]).stdout.strip(),
+        "claude_version": cli_version(args),
         "harness_commit": sh(["git", "-C", str(REPO_ROOT), "describe", "--always", "--dirty"], check=False).stdout.strip(),
         "variants": vs, "cases": cases, "comparisons": comparisons,
         "plan": make_plan(list(cases), labels, args.runs, args.seed),
@@ -697,7 +754,7 @@ def resume_experiment(args) -> tuple[Path, dict]:
     args.no_checkpoint = not m["checkpoint_grading"]
     changed = [n for n, c in m["cases"].items() if dir_hash(Path(c["dir"])) != c["content_hash"]]
     changed += [v["label"] for v in m["variants"] if variants.tree_hash(Path(v["plugin_dir"])) != v["content_hash"]]
-    version = sh([args.claude, "--version"]).stdout.strip()
+    version = cli_version(args)
     if version != m["claude_version"]:
         changed.append(f'claude ({m["claude_version"]} → {version})')
     if changed:
@@ -718,12 +775,16 @@ def run_experiment(out_dir: Path, m: dict, args) -> bool:
         tries = 0  # in this session: resuming after an outage gives the runs it hit a new chance
         while not prior or (prior[-1]["outcome"]["class"] == "infra_failure" and tries <= args.retry_infra):
             tries += 1
+            if (now := cli_version(args)) != m["claude_version"]:
+                print(f"\nStopped: Claude Code changed during the experiment ({m['claude_version']} → {now}). "
+                      f"Install the first version again, or point --claude at it, then: --resume {out_dir}")
+                return False
             attempt = len(prior) + 1
             n = 1 + max((int(re.match(r"run-(\d+)", d.name)[1]) for d in out_dir.glob("run-*")), default=0)
             print(f'[{dt.datetime.now():%H:%M}] {i}/{len(m["plan"])} {slot["case"]} / {slot["variant"]} / run {slot["run"]}'
                   + (f" (attempt {attempt})" if attempt > 1 else ""), flush=True)
             case_dir, case, base = cases[slot["case"]]
-            rec = one_run(slot, case_dir, case, base, plugin_dirs[slot["variant"]], out_dir / f"run-{n:03d}", args, attempt)
+            rec = one_run(slot, case_dir, case, base, plugin_dirs[slot["variant"]], out_dir / f"run-{n:03d}", args, attempt, m["claude_version"])
             results.append(rec)
             prior.append(rec)
             agent, g = rec.get("agent") or {}, rec.get("grade") or {}

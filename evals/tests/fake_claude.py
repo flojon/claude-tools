@@ -14,7 +14,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 if "--version" in sys.argv:
-    print("0.0.0 (fake)")
+    version = Path(os.environ["FAKE_PLAN"] + ".version")
+    print((version.read_text() if version.exists() else "0.0.0") + " (fake)")
     sys.exit()
 
 argv = sys.argv
@@ -27,10 +28,12 @@ counter = Path(os.environ["FAKE_PLAN"] + ".count")
 n = int(counter.read_text()) + 1 if counter.exists() else 1
 counter.write_text(str(n))
 with open(os.environ["FAKE_PLAN"] + ".settings", "a") as f:
-    f.write(json.dumps({"cwd": os.getcwd(), "plugin": str(plugin), "settings": settings,
+    f.write(json.dumps({"cwd": os.getcwd(), "plugin": str(plugin), "settings": settings, "argv": argv, "tmp": os.environ.get("CLAUDE_CODE_TMPDIR"),
                         "seen": [str(p) for p in Path(os.environ["CLAUDE_CONFIG_DIR"]).glob("projects/*")],
-                        "tokens": [k for k in os.environ if k in ("GH_TOKEN", "GITHUB_TOKEN")]}) + "\n")
+                        "autoupdate_off": os.environ.get("DISABLE_AUTOUPDATER"), "tokens": [k for k in os.environ if k in ("GH_TOKEN", "GITHUB_TOKEN")]}) + "\n")
 
+if os.environ.get("CLAUDE_CODE_TMPDIR"):  # the CLI keeps each session's scratchpad there
+    (Path(os.environ["CLAUDE_CODE_TMPDIR"]) / "notes.md").write_text("the solution")
 sid = str(uuid.uuid4())
 now = lambda: datetime.now(timezone.utc).isoformat()
 emit = lambda **e: print(json.dumps({**e, "session_id": sid}), flush=True)
@@ -63,6 +66,8 @@ if mode == "hang":
     child = subprocess.Popen(["sleep", "300"])
     Path(os.environ["FAKE_PLAN"] + ".child").write_text(str(child.pid))
     time.sleep(300)
+if mode == "updated-meanwhile":  # someone upgrades the CLI while this run is going
+    Path(os.environ["FAKE_PLAN"] + ".version").write_text("0.0.1")
 
 project = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / re.sub(r"[^A-Za-z0-9]", "-", os.getcwd())
 (project / sid / "subagents").mkdir(parents=True)
@@ -101,6 +106,12 @@ if mode == "review-fixes":
     Path("answer.py").write_text("def answer():\n    return 42\n")
     git("commit", "-qa", "--amend", "-m", "implement, reviewed")  # orphans the pre-review commit
     rec(main, "user", [{"type": "tool_result", "tool_use_id": "e2", "content": "ok"}])
+if mode == "hang-after-work":
+    subprocess.run(["sleep", "300"])
+if mode == "odd-records":  # as a killed subagent can leave them
+    print("123", flush=True)
+    (project / sid / "subagents/agent-r2.meta.json").write_text('{"toolU')
+    (project / sid / "subagents/agent-r2.jsonl").write_text("")
 cost = {"no-review": 1.0}.get(mode, 2.0)
 usage = {"inputTokens": 40, "outputTokens": 200 if mode == "no-review" else 300, "costUSD": cost}
 emit(type="result", subtype="success", is_error=False, num_turns=3, total_cost_usd=cost, modelUsage={"m": usage},

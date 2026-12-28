@@ -43,7 +43,7 @@ Both adaptive sections keep the round cap, require must-fix findings to be fixed
 
 A block is one ticket and repetition. The effect is the mean within-block difference, treatment minus control: log ratios for cost and time, percentage points for success. Intervals are paired t intervals. `better` and `worse` must also hold after a Bonferroni correction over all verdicts in the experiment.
 
-For success rates with few runs the t interval is an approximation. When no block differs there is no interval at all, and the report gives the failure rate that could still have gone unseen.
+For success rates with few runs the t interval is an approximation. When no block differs there is no interval at all: if every run succeeded, the report gives the failure rate that could still have gone unseen, otherwise how many succeeded. When every block differs by the same amount the interval would have zero width, so an exact sign test decides instead; it needs at least six blocks to say anything.
 
 **Grading before and after review** compares a run with itself, so it needs far fewer runs than comparing variants to show whether review rescues or breaks results.
 

@@ -9,6 +9,7 @@ Comparisons are paired within blocks (one case, one repetition). Each gets one o
   suggestive             it does so only before that correction
   no meaningful difference   the whole interval lies inside the margin set in the experiment
   inconclusive           none of these: the data can't tell
+Where every block shows the same difference in success, a sign test replaces the interval.
 """
 from __future__ import annotations
 
@@ -74,6 +75,13 @@ def compare(comparison: dict, runs: list[dict], metric: str, margins: dict, n_ve
             blocks.setdefault((r["case"], r["run"]), {})[r["variant"]] = math.log(v) if ratio else 100 * v
     diffs: dict[str, list[float]] = {}
     needed = [*comparison["treatment"], *comparison["control"]]
+    ran = {(r["case"], r["run"], r["variant"]) for r in runs}
+    lost = sum(all((*b, v) in ran for v in needed) and not all(v in blocks.get(b, {}) for v in needed) for b in {k[:2] for k in ran})
+    def result(verdict, why):
+        # Runs that hit the time limit report no cost, and they are likely the dearest ones.
+        note = f"{lost} block{'s' * (lost > 1)} left out: a run's {metric} is unknown" if lost else ""
+        return out | {"verdict": verdict, "why": "; ".join(filter(None, (why, note)))}
+
     for (case, _), vals in sorted(blocks.items()):
         if all(v in vals for v in needed):
             t, c = (statistics.mean(vals[v] for v in comparison[side]) for side in ("treatment", "control"))
@@ -84,19 +92,26 @@ def compare(comparison: dict, runs: list[dict], metric: str, margins: dict, n_ve
     out = {"metric": metric, "unit": "%" if ratio else "pp", "blocks": len(pooled), "margin": margin,
            "by_case": {c: show(statistics.mean(ds)) for c, ds in diffs.items()}}
     if len(pooled) < MIN_BLOCKS:
-        return out | {"verdict": "inconclusive", "why": f"{len(pooled)} complete blocks; at least {MIN_BLOCKS} needed"}
+        return result("inconclusive", f"{len(pooled)} complete blocks; at least {MIN_BLOCKS} needed")
     out["effect"] = show(statistics.mean(pooled))
     out["median_effect"] = show(statistics.median(pooled))
     if metric == "success" and not any(pooled):
         # No block differed, so an interval would have zero width and mean nothing.
-        n = sum(r["variant"] in comparison["treatment"] for r in runs)
-        return out | {"verdict": "inconclusive",
-                      "why": "success never differed within a block; "
-                             f"{n} treatment runs can't exclude failure rates up to {100 * failure_upper_bound(n):.0f}%"}
+        treated = [vals[v] > 0 for vals in blocks.values() if all(x in vals for x in needed) for v in comparison["treatment"]]
+        n = len(treated)
+        return result("inconclusive", "success never differed within a block; "
+                      + (f"{n} treatment runs can't exclude failure rates up to {100 * failure_upper_bound(n):.0f}%" if all(treated)
+                         else f"{sum(treated)} of {n} treatment runs succeeded, and the control did the same"))
+    direction = "better" if (out["effect"] > 0) == more_is_better else "worse"
+    if metric == "success" and len(set(pooled)) == 1:
+        # Every block differed by the same amount. An interval would again have zero width, however few
+        # the blocks, so use the exact sign test: n blocks all fall on one side with p = 2 / 2^n.
+        p = 2 / 2 ** len(pooled)
+        why = f"the same difference in all {len(pooled)} blocks, p = {p:.2g} by sign test"
+        return result(direction if p < 0.05 / n_verdicts else f"suggestive: {direction}" if p < 0.05 else "inconclusive", why)
     lo, hi = (show(x) for x in interval(pooled, 0.95))
     alo, ahi = (show(x) for x in interval(pooled, 1 - 0.05 / n_verdicts))
     out |= {"ci": [lo, hi]}
-    direction = "better" if (out["effect"] > 0) == more_is_better else "worse"
     if alo > 0 or ahi < 0:
         small = -margin <= lo and hi <= margin
         verdict, why = ("no meaningful difference", f"real but inside the ±{margin} margin") if small else (direction, "")
@@ -106,7 +121,7 @@ def compare(comparison: dict, runs: list[dict], metric: str, margins: dict, n_ve
         verdict, why = f"suggestive: {direction}", f"doesn't survive correction for {n_verdicts} verdicts"
     else:
         verdict, why = "inconclusive", "the interval includes both no effect and effects beyond the margin"
-    return out | {"verdict": verdict, "why": why}
+    return result(verdict, why)
 
 
 # ------------------------------------------------------------------ data
@@ -183,11 +198,11 @@ def build_report(m: dict, results: list[dict], interrupted: int = 0) -> str:
         rs = by[v]
         wins = sum(r["outcome"]["class"] == "success" for r in rs)
         costs = [r["agent"]["cost_usd"] for r in rs if r["agent"]["cost_usd"] is not None]
+        tokens = [r["agent"]["tokens"] for r in rs if r["agent"]["tokens"]]
         per = f"{sum(costs) / wins:.2f}" if wins and len(costs) == len(rs) else ("no success" if rs and not wins else "–")
         rows.append([v, f"{wins}/{len(rs)}", spread([r["grade"]["score"] for r in rs], 2), spread([r["agent"]["cost_usd"] for r in rs], 2), per,
                      spread([r["agent"]["wall_minutes"] for r in rs]), spread([behaviour(r, "requests", "main") for r in rs], 0),
-                     spread([r["agent"]["tokens"]["output"] / 1000 for r in rs]),
-                     spread([sum(r["agent"]["tokens"].values()) / 1e6 for r in rs], 2)])
+                     spread([t["output"] / 1000 for t in tokens]), spread([sum(t.values()) / 1e6 for t in tokens], 2)])
     L += table(["variant", "success", "score", "cost $", "$ per success", "minutes", "main requests", "output ktok", "total Mtok"], rows)
 
     dims = sorted({d for r in ok for d in r["grade"].get("dimensions", {})})
@@ -281,6 +296,12 @@ def findings(m, verdicts, by, ok) -> list[str]:
     if lost:
         L.append("- Planned runs without a usable result: " + ", ".join(f"{k} {n}" for k, n in lost.items())
                  + ". Their blocks are left out of any comparison that needs them; uneven losses can bias it.")
+    no_cost = {v: n for v, rs in by.items() if (n := sum(r["agent"]["cost_usd"] is None for r in rs))}
+    if no_cost:
+        L.append("- Runs with no known cost: " + ", ".join(f"{k} {n}" for k, n in no_cost.items())
+                 + ". The CLI was stopped, usually at the time limit, before it reported one. Such runs tend to be expensive, so costs for these variants read too low.")
+    if unmeasured := [r["dir"] for r in ok if behaviour(r, "error")]:
+        L.append("- Behaviour could not be measured for " + ", ".join(unmeasured) + "; the reason is in result.json.")
     if not m["model"]:
         L.append("- No model was pinned (`--model`), so a change of the CLI default would mix models.")
     if len({tuple(r["agent"].get("models", [])) for r in ok}) > 1:
@@ -330,7 +351,7 @@ def write_report(out_dir: Path) -> Path:
             for read in CSV.values():
                 try:
                     row.append(read(r))
-                except (KeyError, TypeError):  # a run that failed before this was measured
+                except (KeyError, TypeError, AttributeError):  # a run that failed before this was measured
                     row.append("")
             w.writerow(row)
     return out_dir / "report.md"
@@ -342,7 +363,7 @@ def remeasure(out_dir: Path):
         d = out_dir / r["dir"]
         if r.get("agent") and (d / "transcript.jsonl").exists():
             result = [e for e in measure._events(d / "transcript.jsonl") if e.get("type") == "result"]
-            r["agent"]["behaviour"] = measure.measure(d, result[-1] if result else None)
+            r["agent"]["behaviour"] = measure.safe_measure(d, result[-1] if result else None)
             (d / "result.json").write_text(json.dumps(r, indent=2))
 
 

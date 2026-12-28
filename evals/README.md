@@ -10,7 +10,7 @@ python3 evals/run_eval.py --experiment evals/experiments/adaptive-2x2.json \
   --case EXAMPLE-123 --case EXAMPLE-456 --model <model> --dry-run # run order and budget ceiling
 ```
 
-Drop `--dry-run` to start it. If it is interrupted, or stops because of a usage limit or three infrastructure failures in a row, continue with `--resume evals/results/<timestamp>`.
+Drop `--dry-run` to start it. If it is interrupted, or stops because of a usage limit or three infrastructure failures in a row, continue with `--resume evals/results/<timestamp>`. It also stops if Claude Code's version changes: automatic updates are off inside the runs, but another session or a package manager can still upgrade it.
 
 To compare two versions of the skills without an experiment file:
 
@@ -75,12 +75,13 @@ An experiment file names variants, repetitions, a seed, margins and comparisons.
    - the installed `ks` plugin is disabled, and a run where the variant isn't the only `ks` plugin loaded counts as an infrastructure failure;
    - it works in a throwaway directory under `--work-dir` that doesn't name the variant;
    - it can't read the cases directory, the results, or the source repos, through either Bash or the file tools. Claude Code does tell it which directories are denied;
+   - its scratchpad and temp files go to a directory of its own under `/tmp`, deleted after the run. Claude Code's usual temp directory and checkouts left by other runs (`--keep`, or a killed harness) are hidden, since they can hold an earlier solution;
    - every MCP server is off, so there are no tracker writes;
    - `gh` runs with an empty config, so it can't reach GitHub;
-   - permissions are `acceptEdits`, with no permission bypass. Bash runs in Claude Code's sandbox (needs `bubblewrap` and `socat` on Linux): writes are confined to the throwaway directory, the temp dir and the NuGet/.NET caches, and network to the NuGet hosts. `podman` runs outside the sandbox through the allowlist. Commands Claude Code always asks about (`VAR=$(…) cmd`, loops over `$VAR`, writes into `.git`) are still denied, and counted.
+   - permissions are `acceptEdits`, with no permission bypass. Bash runs in Claude Code's sandbox (needs `bubblewrap` and `socat` on Linux): writes are confined to the throwaway directory, the temp dir and the NuGet/.NET caches, and network to the NuGet hosts. `podman` can't run in that sandbox, so it is off unless the case sets `"podman": true`. It then runs outside, where a container can mount anything you can read, **including the graders and the real fix**. Commands Claude Code always asks about (`VAR=$(…) cmd`, loops over `$VAR`, writes into `.git`) are still denied, and counted.
 
    Other user-level plugins, such as superpowers, still load in every variant.
-3. **Grade.** It takes the newest commit the agent made on any branch, copies the case's hidden graders into it, and runs the case's commands.
+3. **Grade.** It takes the newest commit the agent made on any branch, copies the case's hidden graders into it, and runs the case's commands. A grader's copied files are there only while it runs.
    If a reviewer ran, it also grades the commit that existed when the first one started, which shows what review changed in that same run (`--no-checkpoint` skips this).
 4. **Measure and classify.** See below.
 
@@ -121,6 +122,7 @@ The `turns` column in `summary.md` is the CLI's own `num_turns`. It can miss mos
 
 Each comparison gets a verdict: `better`, `worse`, `no meaningful difference`, `suggestive`, or `inconclusive`. **Inconclusive doesn't mean equal.** It means the data can't tell.
 
+- A run stopped at the time limit reports no cost. Its block is left out of the cost comparison and the report says so. Such runs tend to be expensive, so the variant looks cheaper than it is.
 - Check *uptake* first. If both sides behaved the same, the instruction had no effect to measure.
 - If every run passes every grader, the tickets are too easy to show a quality difference. More repetitions won't fix that; harder tickets will.
 - The intervals describe run-to-run variation on the tickets you ran. More tickets say more about the skill than more repetitions of the same ones.
@@ -143,6 +145,7 @@ Cases live outside this public repo, in `~/.local/share/ks-evals/cases/<name>/` 
     "prompt_file": "prompt.md",
     "timeout_minutes": 120,
     "max_budget_usd": 40,
+    "podman": false,
     "setup": ["optional shell commands run in the fresh clone"],
     "extra_allowed_tools": ["Bash(npm:*)"],
     "graders": [
@@ -155,7 +158,7 @@ Cases live outside this public repo, in `~/.local/share/ks-evals/cases/<name>/` 
   }
   ```
 
-  `dimension` is `functional` (the default), `acceptance`, `regression`, `maintainability` or `verification`. `required` defaults to true and decides whether the run is a success. A grader command can also write `{"items": {"<criterion>": true, …}}` to `$KS_GRADE_OUT`, which gives partial credit per acceptance criterion in one command. Existing case files work unchanged.
+  `dimension` is `functional` (the default), `acceptance`, `regression`, `maintainability` or `verification`. `required` defaults to true and decides whether the run is a success. A grader command can also write `{"items": {"<criterion>": true, …}}` to `$KS_GRADE_OUT`, which gives partial credit per acceptance criterion in one command. Existing case files work unchanged, except that a case whose agent needs podman must now say so.
 
 - `prompt.md`: the slash command and the pasted ticket. It also states the run conditions: no tracker, a local `origin`, no PR or CI, and nobody to answer questions, so the agent decides and records its reasoning instead of stopping to ask.
 - `graders/`: hidden tests. Grade against the ticket's own acceptance criteria, not the merged fix's wider choices. Run `--check-case` before you trust them: they must fail on the base commit and pass on the real fix.

@@ -55,6 +55,33 @@ class Verdicts(unittest.TestCase):
         r = R.compare({"treatment": ["a1b0", "a1b1"], "control": ["a0b0", "a0b1"]}, rs, "cost", R.MARGINS, 1)
         self.assertAlmostEqual(r["effect"], -50, delta=1)
 
+    def success(self, treatment, control, n=1):
+        rs = [{"case": "k", "run": i, "variant": v, "agent": {}, "outcome": {"class": "success" if x else "agent_failure"}}
+              for v, xs in (("t", treatment), ("c", control)) for i, x in enumerate(xs)]
+        return R.compare(C, rs, "success", R.MARGINS, n)
+
+    def test_failing_alike_is_not_called_unseen_failure(self):
+        r = self.success([0] * 5, [0] * 5)
+        self.assertEqual(r["verdict"], "inconclusive")
+        self.assertNotIn("exclude", r["why"])
+        self.assertIn("0 of 5", r["why"])
+        self.assertIn("4 of 5", self.success([1, 1, 1, 1, 0], [1, 1, 1, 1, 0])["why"])
+
+    def test_identical_success_differences_need_enough_blocks(self):
+        # Every block says the same, so the evidence is a coin landing on one side n times: p = 2 / 2^n.
+        for blocks, verdicts, verdict in ((3, 1, "inconclusive"), (5, 1, "inconclusive"), (6, 1, "worse"), (6, 9, "suggestive: worse"), (9, 9, "worse")):
+            r = self.success([0] * blocks, [1] * blocks, verdicts)
+            self.assertEqual((r["verdict"], "ci" in r), (verdict, False), (blocks, verdicts))
+        self.assertEqual(self.success([1] * 6, [0] * 6)["verdict"], "better")
+
+    def test_blocks_without_a_known_cost_are_named(self):
+        rs = runs([(8, 10), (8.1, 10), (7.9, 10), (8, 10), (8, 10)])
+        next(r for r in rs if r["run"] == 4 and r["variant"] == "t")["agent"]["cost_usd"] = None
+        r = cost(rs)
+        self.assertEqual(r["blocks"], 4)
+        self.assertIn("1 block left out", r["why"])
+        self.assertNotIn("left out", cost(rs[:-2])["why"])
+
 
 if __name__ == "__main__":
     unittest.main()
