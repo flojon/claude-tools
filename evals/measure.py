@@ -14,6 +14,7 @@ in this file and described in evals/README.md under "What is measured".
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -51,6 +52,7 @@ class Call:
     error: bool = False
     returned: bool = False
     result: str = ""
+    cwd: str | None = None  # session files only
 
     @property
     def command(self) -> str:
@@ -114,7 +116,7 @@ def _feed(agent: Agent, ev: dict, calls: dict[str, Call]):
         if not isinstance(b, dict):
             continue
         if b.get("type") == "tool_use" and b["id"] not in calls:
-            calls[b["id"]] = c = Call(b["id"], b.get("name", ""), b.get("input") or {}, at, agent.key)
+            calls[b["id"]] = c = Call(b["id"], b.get("name", ""), b.get("input") or {}, at, agent.key, cwd=ev.get("cwd"))
             agent.calls.append(c)
         elif b.get("type") == "tool_result" and b.get("tool_use_id") in calls:
             c = calls[b["tool_use_id"]]
@@ -220,9 +222,32 @@ def verification(c: Call) -> dict | None:
     return {"kind": kind, "outcome": outcome, "command": c.command[:200], "at": c.at, "end": c.end, "agent": c.agent}
 
 
-def _is_source_edit(c: Call, agents) -> bool:
+def _tree(path: str, area: str | None) -> str:
+    """The checkout a path belongs to, told apart from the others in the run's directory."""
+    m = re.match(r".*?/\.claude/worktrees/[^/]+", path)
+    if m:
+        return m[0]
+    return path[len(area) + 1:].split("/")[0] if area and path.startswith(area + "/") else ""
+
+
+def _test_dir(c: Call) -> str | None:
+    """Where a test command ran: its last `cd` before the test, else the session's directory. None if unclear."""
+    before = c.command[:re.search(_AT + _TEST, c.command).start()]
+    cds = re.findall(_AT + r"""cd\s+("[^"]*"|'[^']*'|[^\s;&|]+)""", before)
+    if not cds:
+        return c.cwd
+    values = {k: v.strip("\"'") for k, v in re.findall(r"""(?:^|[\s;&])(\w+)=("[^"]*"|'[^']*'|[^\s;&]+)""", before)}
+    to = re.sub(r"\$\{?(\w+)\}?", lambda m: values.get(m[1], m[0]), cds[-1].strip("\"'"))
+    if re.search(r"[$`~]|^-", to) or not (to.startswith("/") or c.cwd):
+        return None
+    return posixpath.normpath(posixpath.join(c.cwd or "/", to))
+
+
+def _is_source_edit(c: Call, agents, area: str | None = None) -> bool:
+    """`area` is the run's own directory. Whatever is written elsewhere (scratchpad, temp files) isn't source."""
     return (c.name in EDIT and c.returned and not c.error
             and not re.search(r"/\.git/|/ticket-notes[^/]*$", c.path)  # the skill's own notes file
+            and (area is None or not c.path.startswith("/") or c.path.startswith(area + "/"))
             and agents[c.agent].role != "plan")
 
 
@@ -279,7 +304,10 @@ def measure(run_dir: Path, result_event: dict | None = None) -> dict:
     reviews = [a for a in subs if a.role == "review"]
     parents = {a.parent for a in reviews}
     reviewers = [a for a in reviews if a.key not in parents]  # a round subagent that dispatches reviewers isn't one itself
-    edits = [c for c in calls if _is_source_edit(c, agents) and c.at is not None]
+    # The checkout sits in the run's directory, next to any reference repos and sibling worktrees.
+    root = next((ev["cwd"] for ev in _events(run_dir / "transcript.jsonl") if ev.get("cwd")), None) if (run_dir / "transcript.jsonl").exists() else None
+    area = posixpath.dirname(root) if root else None
+    edits = [c for c in calls if _is_source_edit(c, agents, area) and c.at is not None]
 
     # Stage boundaries, in run order. Each instant belongs to exactly one stage.
     begin, end = agents["main"].start, agents["main"].end
@@ -303,7 +331,10 @@ def measure(run_dir: Path, result_event: dict | None = None) -> dict:
     # Split each model's reported cost over its messages, so the parts add up to the reported total.
     by_role = by_stage = coverage = None
     dispatch_cost: dict[str, float] = defaultdict(float)
-    model_usage = (result_event or {}).get("modelUsage") or {}
+    # The result may name the context window ("claude-x[1m]"); the session files never do.
+    model_usage: dict[str, Counter] = defaultdict(Counter)
+    for name, m in ((result_event or {}).get("modelUsage") or {}).items():
+        model_usage[re.sub(r"\[[^\]]*\]$", "", name)].update({k: m.get(k) or 0 for k in ("costUSD", "outputTokens")})
     messages = [(a, u) for a in agents.values() for u in a.usage.values()]
     if source == "session" and model_usage and messages:
         weights = Counter()
@@ -311,21 +342,28 @@ def measure(run_dir: Path, result_event: dict | None = None) -> dict:
             weights[u.get("model")] += _weight(u)
         roles, stages = Counter(), Counter()
         for a, u in messages:
-            total = (model_usage.get(u.get("model")) or {}).get("costUSD") or 0
+            total = model_usage[u["model"]]["costUSD"] if u.get("model") in model_usage else 0
             cost = total * _weight(u) / weights[u.get("model")] if weights[u.get("model")] else 0
             roles[a.role] += cost
             stages[stage(u.get("at"))] += cost
             dispatch_cost[a.key] += cost
-        by_role = {r: round(roles[r], 4) for r in ROLES if r in roles}
-        by_stage = {s: round(stages[s], 4) for s in STAGES}
+        if sum(roles.values()) or not sum(m["costUSD"] for m in model_usage.values()):  # else no name matched: unknown, not free
+            by_role = {r: round(roles[r], 4) for r in ROLES if r in roles}
+            by_stage = {s: round(stages[s], 4) for s in STAGES}
         # Share of the reported output tokens found in the session files. Well below 1
         # means messages are missing and the split is not to be trusted.
-        reported = sum(m.get("outputTokens") or 0 for m in model_usage.values())
+        reported = sum(m["outputTokens"] for m in model_usage.values())
         coverage = round(sum(u.get("output_tokens") or 0 for _, u in messages) / reported, 3) if reported else None
 
-    checks = sorted(filter(None, map(verification, calls)), key=lambda v: v["at"] or 0)
-    last_edit = max((c.end or c.at for c in edits), default=None)
-    final = [v for v in checks if v["kind"] == "test" and last_edit is not None and (v["at"] or 0) >= last_edit]
+    denied = {d.get("tool_use_id") for d in (result_event or {}).get("permission_denials") or []}  # these never ran
+    ran = sorted((c for c in calls if c.id not in denied and verification(c)), key=lambda c: c.at or 0)
+    checks = [verification(c) for c in ran]
+    # Agents also try things out in throwaway worktrees, such as breaking the code to see a test fail.
+    # The checkout with the most edits is taken as the delivered one, and only its edits and tests count here.
+    delivered = Counter(_tree(c.path, area) for c in edits).most_common(1)[0][0] if edits else None
+    last_edit = max((c.end or c.at for c in edits if _tree(c.path, area) == delivered), default=None)
+    final = [v for c, v in zip(ran, checks) if v["kind"] == "test" and last_edit is not None and (c.at or 0) >= last_edit
+             and ((where := _test_dir(c)) is None or _tree(where, area) == delivered)]
     if last_edit is None:
         verified = None
     elif not final:

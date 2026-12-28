@@ -106,10 +106,12 @@ A usage limit stops the experiment at once, also when only a subagent hit it: th
   - A subagent's **role** comes from the words of its dispatch.
   - A **review wave** is a group of reviewers running at the same time.
   - **Stages** are bounded by the first source edit or implementation dispatch, and the first and last reviewer.
-  - **Verification** outcomes are read from the command's result, and are `unknown` when a chain or pipe hides which command failed.
+  - **Verification** outcomes are read from the command's result, and are `unknown` when a chain or pipe hides which command failed. Refused commands don't count as runs.
+  - **Tests after last edit** looks only at the checkout with the most edits, so breaking code on purpose in a throwaway worktree doesn't count as a failure.
+  - **Source edits** are those in the run's own directory. Scratchpad and temp files aren't source.
   - **Repeated calls** are identical calls by one agent with no edit in between.
   - Edits made through Bash (`sed -i`, a heredoc) aren't seen as edits.
-- *Estimated:* cost by role, stage and subagent. Each model's reported cost is shared out by token weight.
+- *Estimated:* cost by role, stage and subagent. Each model's reported cost is shared out by token weight. Left empty if the session files name none of the reported models.
 
 The `turns` column in `summary.md` is the CLI's own `num_turns`. It can miss most of a run that waited for subagents, so prefer *main requests* in `report.md`.
 
