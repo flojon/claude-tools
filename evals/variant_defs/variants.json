@@ -1,0 +1,106 @@
+{
+  "factors": {
+    "delegation": {
+      "question": "Does being told to delegate implementation beat letting the agent decide?",
+      "levels": {
+        "prescribed": {
+          "description": "The skill tells the agent to dispatch implementation to a subagent."
+        },
+        "adaptive": {
+          "description": "The agent decides whether implementation is worth a subagent.",
+          "sections": [
+            {
+              "file": "skills/implement-ticket/SKILL.md",
+              "heading": "## Orchestration model",
+              "with": "sections/orchestration.delegation-adaptive.md"
+            },
+            {
+              "file": "skills/implement-ticket/SKILL.md",
+              "heading": "### 5a — Implementation",
+              "with": "sections/5a.delegation-adaptive.md"
+            }
+          ]
+        }
+      }
+    },
+    "review": {
+      "question": "Does the prescribed review loop beat letting the agent choose the review depth?",
+      "levels": {
+        "prescribed": {
+          "description": "pr-review-loop as written: at least one fresh-context round, axes earned from its table, re-review after a must-fix."
+        },
+        "adaptive": {
+          "description": "The agent sets depth from risk and findings, from no independent review up to the full loop, under the same round cap.",
+          "sections": [
+            {
+              "file": "skills/implement-ticket/SKILL.md",
+              "heading": "### 5b — Review",
+              "with": "sections/5b.review-adaptive.md"
+            }
+          ]
+        },
+        "self": {
+          "description": "No fresh-context reviewers: the agent reviews its own diff. Ablation for what independent review buys.",
+          "sections": [
+            {
+              "file": "skills/implement-ticket/SKILL.md",
+              "heading": "## Orchestration model",
+              "with": "sections/orchestration.review-self.md"
+            },
+            {
+              "file": "skills/implement-ticket/SKILL.md",
+              "heading": "### 5b — Review",
+              "with": "sections/5b.review-self.md"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "variants": {
+    "baseline": {
+      "ref": "5ea154faed89dbe57b41330fe537b78984064ed8",
+      "description": "Original, prescriptive skills (the parent of the rewrite commit). Differs from the others in many ways at once, across three skills."
+    },
+    "outcome-oriented": {
+      "ref": "b72dd117fb7502c9cbeb253c81dd32cf4f96a896",
+      "levels": {
+        "delegation": "prescribed",
+        "review": "prescribed"
+      },
+      "description": "The rewritten skill as committed."
+    },
+    "adaptive-delegation": {
+      "ref": "b72dd117fb7502c9cbeb253c81dd32cf4f96a896",
+      "levels": {
+        "delegation": "adaptive",
+        "review": "prescribed"
+      },
+      "description": "Rewritten skill; the agent decides whether to delegate implementation."
+    },
+    "adaptive-reviews": {
+      "ref": "b72dd117fb7502c9cbeb253c81dd32cf4f96a896",
+      "levels": {
+        "delegation": "prescribed",
+        "review": "adaptive"
+      },
+      "description": "Rewritten skill; the agent decides review depth."
+    },
+    "fully-adaptive": {
+      "ref": "b72dd117fb7502c9cbeb253c81dd32cf4f96a896",
+      "levels": {
+        "delegation": "adaptive",
+        "review": "adaptive"
+      },
+      "description": "Rewritten skill; both decisions are the agent's."
+    },
+    "self-review": {
+      "ref": "b72dd117fb7502c9cbeb253c81dd32cf4f96a896",
+      "levels": {
+        "delegation": "prescribed",
+        "review": "self"
+      },
+      "description": "Rewritten skill without independent reviewers."
+    }
+  }
+}

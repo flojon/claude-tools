@@ -1,0 +1,27 @@
+{
+  "name": "adaptive-2x2",
+  "question": "Should the skill prescribe delegation and review depth, or leave either to the agent?",
+  "variants": ["baseline", "outcome-oriented", "adaptive-delegation", "adaptive-reviews", "fully-adaptive"],
+  "runs": 6,
+  "seed": 1,
+  "margins": {"success_pp": 10, "cost_pct": 10, "time_pct": 10},
+  "comparisons": [
+    {
+      "name": "Main effect: adaptive delegation",
+      "treatment": ["adaptive-delegation", "fully-adaptive"],
+      "control": ["outcome-oriented", "adaptive-reviews"],
+      "uptake": "implementation_delegated"
+    },
+    {
+      "name": "Main effect: adaptive reviews",
+      "treatment": ["adaptive-reviews", "fully-adaptive"],
+      "control": ["outcome-oriented", "adaptive-delegation"],
+      "uptake": "reviewers"
+    },
+    {
+      "name": "Whole rewrite (bundle, not one instruction)",
+      "treatment": ["outcome-oriented"],
+      "control": ["baseline"]
+    }
+  ]
+}

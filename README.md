@@ -26,4 +26,4 @@ Each plugin below is installed independently — installing this marketplace doe
 
 ## Measuring skill changes
 
-`evals/` holds a harness that runs implement-ticket headless against an already-solved ticket and compares skill variants on score, cost, tokens and time. See [evals/README.md](evals/README.md).
+`evals/` holds a harness that runs implement-ticket headless against an already-solved ticket and compares skill variants on quality, cost and time, including controlled experiments on single instructions. See [evals/README.md](evals/README.md).
