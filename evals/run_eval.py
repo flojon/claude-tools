@@ -351,7 +351,7 @@ def summarize_transcript(path: Path, wall: float, timed_out: bool, plugin_dir: P
                         agents += 1
                         agent_ids.add(block.get("id"))
                         inp = block.get("input") or {}
-                        if re.search(r"review", f'{inp.get("description", "")} {inp.get("prompt", "")[:400]}', re.I):
+                        if measure.role(measure.Agent("", description=str(inp.get("description") or ""), prompt=str(inp.get("prompt") or ""))) == "review":
                             review_ids.add(block.get("id"))
                     elif block.get("name") == "Skill":
                         skills += 1
@@ -419,11 +419,14 @@ def summarize_transcript(path: Path, wall: float, timed_out: bool, plugin_dir: P
 DIMENSIONS = ("functional", "acceptance", "regression", "maintainability", "verification")
 
 
-def grade(case: dict, case_dir: Path, work: Path, run_dir: Path, base: str) -> dict:
-    sha = newest_result_commit(work, base)
-    if not sha:
-        return {"result_commit": None, "graders": {}, "score": 0.0, "passed_required": False}
-    return grade_commit(case, case_dir, work, run_dir, base, sha)
+def grade_run(rec: dict, commits: dict, case: dict, case_dir: Path, work: Path, run_dir: Path, base: str):
+    """Grade what the agent delivered, and the commit from before review if there is one."""
+    if not commits["final"]:
+        rec["grade"] = {"result_commit": None, "graders": {}, "score": 0.0, "passed_required": False}
+        return
+    rec["grade"] = grade_commit(case, case_dir, work, run_dir, base, commits["final"])
+    if commits["pre_review"]:
+        rec["pre_review_grade"] = grade_checkpoint(case, case_dir, work, run_dir, base, commits["pre_review"], rec["grade"])
 
 
 def grade_commit(case: dict, case_dir: Path, work: Path, run_dir: Path, base: str, sha: str, tag: str = "") -> dict:
@@ -631,15 +634,20 @@ def one_run(slot: dict, case_dir: Path, case: dict, base: str, plugin_dir: Path,
     area = Path(tempfile.mkdtemp(prefix=AREA_PREFIX, dir=Path(args.work_dir).expanduser())).resolve()
     # Kept short and apart from the checkout: sockets go here, and their paths may have about 100 characters.
     tmp = Path(tempfile.mkdtemp(prefix="ks-", dir="/tmp" if Path("/tmp").is_dir() else None)).resolve()
+    if args.keep:
+        rec["fixture"] = str(area)
     try:
         work = build_fixture(case, area)
         rec["agent"] = run_agent(case, case_dir, plugin_dir, work, tmp, run_dir, args)
         if rec["agent"]["claude_version"] not in (None, cli.split()[0]):
             raise RuntimeError(f'Claude Code {rec["agent"]["claude_version"]} ran, but this experiment uses {cli}')
-        rec["grade"] = g = grade(case, case_dir, work, run_dir, base)
-        at = rec["agent"]["behaviour"].get("first_review_at")
-        if at and g["result_commit"] and not args.no_checkpoint:
-            rec["pre_review_grade"] = grade_checkpoint(case, case_dir, work, run_dir, base, at, g)
+        final, at = newest_result_commit(work, base), rec["agent"]["behaviour"].get("first_review_at")
+        commits = {"final": final, "pre_review": commit_before(work, base, at) if final and at and not args.no_checkpoint else None}
+        try:
+            save_ungraded(run_dir, rec, commits, work, base, [] if args.keep else [area, tmp])
+        except (RuntimeError, OSError) as e:  # a safety net; without it the run can still be graded now
+            print(f"    couldn't save the agent's commits, so a stop while grading would lose this run: {str(e)[:300]}", flush=True)
+        grade_run(rec, commits, case, case_dir, work, run_dir, base)
     except Exception as e:  # recorded and classified below, so one bad run can't end the experiment
         rec["harness_error"] = f"{type(e).__name__}: {str(e)[:1500]}"
     finally:  # also on Ctrl-C: what is left here would show a later run the solution
@@ -647,17 +655,65 @@ def one_run(slot: dict, case_dir: Path, case: dict, base: str, plugin_dir: Path,
         if not args.keep:
             shutil.rmtree(area, ignore_errors=True)
     rec["outcome"] = classify(rec)
-    if args.keep:
-        rec["fixture"] = str(area)
-    (run_dir / "result.json").write_text(json.dumps(rec, indent=2))
+    store_result(run_dir, rec)
     return rec
 
 
-def grade_checkpoint(case, case_dir, work, run_dir, base, at, final) -> dict | None:
+def store_result(run_dir: Path, rec: dict):
+    (run_dir / "result.json").write_text(json.dumps(rec, indent=2))
+    (run_dir / UNGRADED).unlink(missing_ok=True)
+
+
+UNGRADED = "ungraded.json"  # there while a run has an agent's work but no result.json
+
+
+def save_ungraded(run_dir: Path, rec: dict, commits: dict, work: Path, base: str, leftovers: list[Path]):
+    """Keep what the agent delivered, so that a stop from here on costs only the grading and not the agent run.
+
+    `leftovers` is what a killed harness fails to delete; finish_grading does it instead.
+    """
+    refs = []
+    for name, sha in commits.items():
+        if sha:
+            refs.append(f"refs/ks-eval/{name}")
+            sh(["git", "-C", str(work), "update-ref", refs[-1], sha])
+    if refs:
+        sh(["git", "-C", str(work), "bundle", "create", "-q", str(run_dir / "agent-code.bundle"), *refs, f"^{base}"])
+    part = run_dir / (UNGRADED + ".part")  # renamed when complete, so a kill can't leave half a file
+    part.write_text(json.dumps({"rec": rec, "commits": commits, "leftovers": [str(p) for p in leftovers]}))
+    part.rename(run_dir / UNGRADED)
+
+
+def finish_grading(out_dir: Path, cases: dict, args) -> bool:
+    """Grade the runs whose agent had finished when the harness was stopped. Starts no agent."""
+    found = False
+    for saved in sorted(out_dir.glob(f"run-*/{UNGRADED}")):
+        run_dir, s, found = saved.parent, json.loads(saved.read_text()), True
+        for p in (*s["leftovers"], run_dir / "grade", run_dir / "grade-pre-review"):
+            shutil.rmtree(p, ignore_errors=True)
+        if (run_dir / "result.json").exists():  # stopped just after the grading
+            try:
+                json.loads((run_dir / "result.json").read_text())
+                saved.unlink()
+                continue
+            except json.JSONDecodeError:
+                pass
+        rec = s["rec"]
+        print(f'grading {run_dir.name}, stopped earlier: {rec["case"]} / {rec["variant"]} / run {rec["run"]}', flush=True)
+        case_dir, case, base = cases[rec["case"]]
+        Path(args.work_dir).expanduser().mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=AREA_PREFIX, dir=Path(args.work_dir).expanduser()) as t:
+            work = build_fixture(case, Path(t).resolve())
+            if s["commits"]["final"]:
+                sh(["git", "-C", str(work), "fetch", "-q", str(run_dir / "agent-code.bundle"), "refs/ks-eval/*:refs/ks-eval/*"])
+            grade_run(rec, s["commits"], case, case_dir, work, run_dir, base)
+        rec |= {"graded_on_resume": True, "outcome": classify(rec)}
+        store_result(run_dir, rec)
+    return found
+
+
+def grade_checkpoint(case, case_dir, work, run_dir, base, sha, final) -> dict:
     """Grade the commit that existed when the first reviewer started: what review itself changed."""
-    sha = commit_before(work, base, at)
-    if not sha:
-        return None
     tree = lambda c: sh(["git", "-C", str(work), "rev-parse", c + "^{tree}"]).stdout
     if tree(sha) == tree(final["result_commit"]):
         return {**final, "result_commit": sha, "same_tree_as_final": True}
@@ -746,19 +802,30 @@ def start_experiment(args, spec: dict) -> tuple[Path, dict]:
 
 
 def resume_experiment(args) -> tuple[Path, dict]:
-    """Continue with the manifest's settings, refusing if anything that must stay constant has changed."""
+    """Continue with the manifest's settings, refusing if anything that must stay constant has changed.
+
+    Grading comes first and needs only unchanged tickets: the skill text and the CLI matter to runs still to come.
+    """
     out_dir = Path(args.resume).expanduser().resolve()
     m = json.loads((out_dir / "manifest.json").read_text())
     for key in ("model", "effort", "max_budget_usd", "retry_infra"):
         setattr(args, key, m[key])
     args.no_checkpoint = not m["checkpoint_grading"]
-    changed = [n for n, c in m["cases"].items() if dir_hash(Path(c["dir"])) != c["content_hash"]]
-    changed += [v["label"] for v in m["variants"] if variants.tree_hash(Path(v["plugin_dir"])) != v["content_hash"]]
+    refuse = "can't resume, these changed since the experiment started: "
+    if changed := [n for n, c in m["cases"].items() if dir_hash(Path(c["dir"])) != c["content_hash"]]:
+        raise SystemExit(refuse + ", ".join(changed))
+    if finish_grading(out_dir, {n: load_case(c["dir"], args.cases_dir) for n, c in m["cases"].items()}, args):
+        write_summary(report.load_results(out_dir), out_dir)
+        report.write_report(out_dir)
+    last = {tuple(r[k] for k in ("case", "run", "variant")): r["outcome"]["class"] for r in report.load_results(out_dir)}
+    if all(last.get(tuple(s[k] for k in ("case", "run", "variant")), "infra_failure") != "infra_failure" for s in m["plan"]):
+        return out_dir, m  # nothing left to run
+    changed = [v["label"] for v in m["variants"] if variants.tree_hash(Path(v["plugin_dir"])) != v["content_hash"]]
     version = cli_version(args)
     if version != m["claude_version"]:
         changed.append(f'claude ({m["claude_version"]} → {version})')
     if changed:
-        raise SystemExit("can't resume, these changed since the experiment started: " + ", ".join(changed))
+        raise SystemExit(refuse + ", ".join(changed))
     for d in out_dir.glob("run-*"):
         if d.is_dir() and not (d / "result.json").exists() and not d.name.endswith("-interrupted"):
             d.rename(d.with_name(d.name + "-interrupted"))  # kept, and counted in the report

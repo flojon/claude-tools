@@ -40,6 +40,9 @@ _DISCARD = r"(?:/usr/bin/)?git\s+(?:-C\s+\S+\s+)?(?:reset\s+--hard|checkout\s+(?
 _FAILED = re.compile(r"Failed!|\bFAILED\b|\b[1-9]\d* (?:tests? )?failed|Failed:\s*[1-9]|\berror (?:CS|TS)\d+|npm ERR!")
 _PASSED = re.compile(r"Passed!|\b[1-9]\d* passed|Build succeeded|^OK\b|test result: ok|^ok\s+\S+", re.M)
 
+# "Apply review round 1 fixes" names a review, but does the implementer's work.
+_APPLIES_FIXES = re.compile(r"\W*(?:(?:[a-z]+-\d+|round \d+)\W+)*(?:apply|address|resolve)\b.*\b(?:fix(?:es)?|findings|comments|feedback)\b", re.I)
+
 
 @dataclass
 class Call:
@@ -163,13 +166,15 @@ def load_agents(run_dir: Path) -> tuple[dict[str, Agent], str]:
             a.prompt = str(c.input.get("prompt") or "")
     for a in agents.values():
         if a.key != "main":
-            a.role = _role(a)
+            a.role = role(a)
     return agents, source
 
 
-def _role(a: Agent) -> str:
+def role(a: Agent) -> str:
     """From the dispatch's own words: its description first, then the start of its prompt."""
     for text in (a.description, a.prompt[:400]):
+        if _APPLIES_FIXES.match(text):
+            return "implement"
         phase = re.search(r"phase (\d[ab]?)", text, re.I)
         if phase and phase[1].lower() in PHASE_ROLES:
             return PHASE_ROLES[phase[1].lower()]

@@ -92,7 +92,7 @@ def write(value, msg):
 rec(main, "assistant", [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": os.path.abspath("answer.py")}}], U, "m1")
 write(41 if mode in ("review-fixes", "wrong") else 42, "implement")
 rec(main, "user", [{"type": "tool_result", "tool_use_id": "e1", "content": "ok"}])
-if mode != "no-review":
+if mode not in ("no-review", "fix-agent", "only-a-branch"):
     time.sleep(1.1)  # commit dates have one-second resolution
     d = {"description": "Review round 1: correctness", "prompt": "look"}
     rec(main, "assistant", [{"type": "tool_use", "id": "r1", "name": "Agent", "input": d}], U, "m2")
@@ -106,6 +106,14 @@ if mode == "review-fixes":
     Path("answer.py").write_text("def answer():\n    return 42\n")
     git("commit", "-qa", "--amend", "-m", "implement, reviewed")  # orphans the pre-review commit
     rec(main, "user", [{"type": "tool_result", "tool_use_id": "e2", "content": "ok"}])
+if mode == "only-a-branch":  # at an old commit, so there is nothing new to save
+    git("checkout", "-q", "main")
+    git("reset", "-q", "--hard", "origin/main")
+    git("branch", "old", "main~1")
+if mode == "fix-agent":  # no reviewer, only an agent that applies what the main thread found
+    emit(type="assistant", message={"content": [{"type": "tool_use", "id": "f1", "name": "Agent", "input": {
+        "description": "Apply review fixes", "prompt": "Apply these review fixes."}}]})
+    emit(type="user", message={"content": [{"type": "tool_result", "tool_use_id": "f1", "content": "done"}]})
 if mode == "hang-after-work":
     subprocess.run(["sleep", "300"])
 if mode == "odd-records":  # as a killed subagent can leave them
