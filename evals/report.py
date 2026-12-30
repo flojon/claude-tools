@@ -261,6 +261,12 @@ def build_report(m: dict, results: list[dict], interrupted: int = 0) -> str:
           f'- other plugins loaded: {", ".join(sorted({x for r in ok for x in r["agent"].get("other_plugins", [])})) or "–"}',
           f'- seed {m["seed"]}, budget ${m["max_budget_usd"]:g} per run unless the ticket sets one, margins {margins}', ""]
     L += table(["ticket", "base commit", "case hash"], [[n, c["base_commit"][:12], c["content_hash"]] for n, c in m["cases"].items()])
+    replays = {n: c["start"] for n, c in m["cases"].items() if c.get("start")}
+    if replays:
+        L += ["Review replays start from code an earlier run had when its review began:", "",
+              *table(["ticket", "starting commit", "from", "required graders before review"],
+                     [[n, s["commit"][:12], s["from"], "pass" if s["grade"]["passed_required"] else "fail: " + ", ".join(
+                         g for g, d in s["grade"]["details"].items() if d["required"] and d["status"] != "pass")] for n, s in replays.items()])]
     L += table(["variant", "content hash", "from", "what it is"],
                [[v["label"], v["content_hash"], (v.get("definition") or {}).get("ref", v.get("commit") or v["source"])[:12] if v["kind"] != "directory" else v["source"],
                  " ".join(filter(None, [(v.get("definition") or {}).get("description"),
@@ -290,6 +296,9 @@ def findings(m, verdicts, by, ok) -> list[str]:
     L += ["", "**Limits on these conclusions**", ""]
     if ok and all(r["grade"].get("passed_required") for r in ok):
         L.append("- Every usable run passed every required grader. These tickets can't show a quality gain, and only a large loss would show. Add harder tickets before concluding anything about quality.")
+    if any(c.get("start") for c in m["cases"].values()):
+        L.append("- Review replays: every run of such a ticket starts from the same finished code. They show what review does to that code, not what a variant "
+                 "achieves on a whole ticket, and their cost and time leave out the implementation.")
     if len(m["cases"]) < 5:
         L.append(f'- {len(m["cases"])} ticket(s): the intervals cover run-to-run variation on these tickets, not how the effect varies across tickets.')
     lost = {v: n for v in by if (n := sum(p["variant"] == v for p in m["plan"]) - len(by[v]))}
@@ -324,7 +333,7 @@ def review_value(by, labels) -> list[str]:
     if not rows:
         return []
     return ["### What review changed", "",
-            "Each run is graded twice: the commit that existed when the first reviewer started, and the final one. "
+            "Each run is graded twice: the commit that existed when the first reviewer started (in a replay, the code it was given), and the final one. "
             "It misses work that was uncommitted when review began, and counts anything done after that point as review's.", "",
             *table(["variant", "runs with both", "failing → passing", "passing → failing", "no change in result", "code identical"], rows)]
 

@@ -68,6 +68,26 @@ An experiment file names variants, repetitions, a seed, margins and comparisons.
 
 `margins` set the smallest effect worth caring about. **Decide them before looking at results.**
 
+## Replaying only the review
+
+Most of a run's cost can be review, and most questions about review don't need a new implementation. `--review-from` starts from the code an earlier run had when its review began:
+
+```bash
+python3 evals/run_eval.py --check-case --review-from evals/results/<timestamp>/run-001   # what is there to fix? no agent, no cost
+python3 evals/run_eval.py --review-from evals/results/<timestamp>/run-001 \
+  --variant outcome-oriented --variant adaptive-reviews --dry-run
+```
+
+It can be repeated, and combined with `--case`, `--runs` and `--experiment`. It works for a run that has an `agent-code.bundle` and was graded before review.
+
+- **Fixture:** as in any run, plus the earlier code on a branch named `<ticket>-implementation`, checked out and pushed. The reviewed version isn't in the repo.
+- **Agent:** it gets the ticket's own prompt and a note that an earlier session implemented the ticket, so it should continue at review. It still does its own intake and lands the result, so it costs somewhat more than the reviewers alone. The note doesn't say how to review; that is what the variants differ in.
+- **Grading:** the starting code is graded once, before any agent starts. If a grader can't run, the experiment stops there, at no cost. Each run's final commit is then compared with that grade, under *What review changed* in the report. A run that changes nothing keeps the starting grade.
+
+Reviewers must get a problem fixed, not just mention it, for the graders to notice.
+
+Choose starting points with care. Code that fails a hidden test shows whether review rescues it, and says nothing about how often such failures happen. Only code that already passes can show review breaking something.
+
 ## What a run does
 
 1. **Fixture.** It creates a local bare `origin` holding only the case's base commit as `main`, then clones it. The real fix, later commits and other branches are absent, so the agent can't find the answer in history.
