@@ -10,7 +10,7 @@ python3 evals/run_eval.py --experiment evals/experiments/adaptive-2x2.json \
   --case EXAMPLE-123 --case EXAMPLE-456 --model <model> --dry-run # run order and budget ceiling
 ```
 
-Drop `--dry-run` to start it. If it is interrupted, or stops because of a usage limit or three infrastructure failures in a row, continue with `--resume evals/results/<timestamp>`. It also stops if Claude Code's version changes: automatic updates are off inside the runs, but another session or a package manager can still upgrade it.
+Drop `--dry-run` to start it. If it is interrupted, or stops because of a usage limit or three infrastructure failures in a row, continue with `--resume evals/results/<timestamp>`. A run whose agent had already finished is then only graded, from the commits saved in its folder, so nothing is paid for twice. The experiment also stops if Claude Code's version changes: automatic updates are off inside the runs, but another session or a package manager can still upgrade it.
 
 To compare two versions of the skills without an experiment file:
 
@@ -27,7 +27,7 @@ Results go to `evals/results/<timestamp>/` (gitignored):
 | `summary.md` | the short table of averages |
 | `runs.csv` | one row per run, for your own analysis |
 | `manifest.json` | everything needed to reproduce it: variants and their hashes, tickets, seed, run order, versions |
-| `run-NNN/` | `result.json`, `transcript.jsonl`, `session/` (one file per subagent) and grader logs |
+| `run-NNN/` | `result.json`, `transcript.jsonl`, `session/` (one file per subagent), `agent-code.bundle` (the graded commits; `git fetch <file> 'refs/ks-eval/*:refs/ks-eval/*'` in the ticket's repo) and grader logs |
 | `skill-N/` | the exact skill text each variant ran |
 
 Both reports are rewritten after every run. `python3 evals/report.py <dir>` rebuilds them, and `--remeasure` also recomputes behaviour from the stored transcripts, so an improved metric can be applied to old runs.
@@ -104,7 +104,7 @@ A usage limit stops the experiment at once, also when only a subagent hit it: th
 
 - *Read directly:* cost, tokens, model requests, time, tool calls by category, tool errors, characters returned into context, skills invoked, peak context, permission denials, and each subagent with its time and tool calls.
 - *Rules of thumb, so check transcripts before relying on them:*
-  - A subagent's **role** comes from the words of its dispatch.
+  - A subagent's **role** comes from the words of its dispatch. One sent to apply review fixes counts as an implementer. But a pr-review-loop round that fixes inline is one agent doing both, and counts as review. So compare the cost of review between variants by stage, not by role.
   - A **review wave** is a group of reviewers running at the same time.
   - **Stages** are bounded by the first source edit or implementation dispatch, and the first and last reviewer.
   - **Verification** outcomes are read from the command's result, and are `unknown` when a chain or pipe hides which command failed. Refused commands don't count as runs.

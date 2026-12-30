@@ -1,6 +1,7 @@
 """The whole harness on a toy ticket, with fake_claude.py in place of the agent."""
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -45,11 +46,16 @@ class EndToEnd(unittest.TestCase):
             "graders": [{"name": "criteria", "dimension": "acceptance", "copy": {"graders/hidden.py": "hidden.py"},
                          "run": f"PYTHONDONTWRITEBYTECODE=1 {sys.executable} hidden.py"}], **extra}))
 
-    def run_eval(self, *args, plan=None):
+    def start(self, *args, plan=None):
         (self.t / "plan.json").write_text(json.dumps({"default": "no-review", **(plan or {})}))
         env = os.environ | {"FAKE_PLAN": str(self.t / "plan.json"), "CLAUDE_CONFIG_DIR": str(self.t / "cfg"), "GH_TOKEN": "x"}
-        r = subprocess.run([sys.executable, str(RUN), "--case", "toy", "--cases-dir", str(self.t / "cases"), "--out", str(self.t / "out"), "--work-dir", str(self.t / "work"),
-                            "--claude", str(self.fake), *args], env=env, capture_output=True, text=True)
+        return subprocess.Popen([sys.executable, str(RUN), "--case", "toy", "--cases-dir", str(self.t / "cases"), "--out", str(self.t / "out"), "--work-dir", str(self.t / "work"),
+                                 "--claude", str(self.fake), *args], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def run_eval(self, *args, plan=None):
+        p = self.start(*args, plan=plan)
+        r = subprocess.CompletedProcess(p.args, None, *p.communicate())
+        r.returncode = p.returncode
         dirs = sorted((self.t / "out").glob("2*"))
         self.out = dirs[-1] if dirs else None
         self.results = [json.loads(p.read_text()) for p in sorted(self.out.glob("run-*/result.json"))] if dirs else []
@@ -205,6 +211,70 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("2 of 2 planned runs usable, 3 not counted, 1 interrupted", (self.out / "report.md").read_text())
         (self.case / "prompt.md").write_text("something else")
         self.assertIn("toy", self.run_eval("--resume", str(self.out)).stderr)
+
+    def test_a_run_stopped_while_grading_is_graded_on_resume_without_a_new_agent(self):
+        for sig in (signal.SIGKILL, signal.SIGINT):
+            with self.subTest(sig.name):
+                grading = self.t / f"grading-{sig.name}"
+                self.write_case(graders=[{"name": "criteria", "dimension": "acceptance", "copy": {"graders/hidden.py": "hidden.py"},
+                                          "run": f"[ -e {grading} ] || {{ touch {grading}; sleep 3; exit 1; }}; {sys.executable} hidden.py"}])
+                (self.t / "plan.json.count").unlink(missing_ok=True)
+                (self.t / "plan.json.version").write_text("0.0.0")
+                p = self.start("--variant", "outcome-oriented", plan={"default": "review-fixes"})
+                deadline = time.time() + 30
+                while not grading.exists() and time.time() < deadline:
+                    time.sleep(0.05)
+                p.send_signal(sig)
+                p.communicate()
+                out = sorted((self.t / "out").glob("2*"))[-1]
+                self.assertFalse((out / "run-001/result.json").exists())
+                (self.t / "plan.json.version").write_text("0.0.1")  # grading needs no particular CLI
+                r = self.run_eval("--resume", str(out), plan={"default": "review-fixes"})
+                self.assertEqual((r.returncode, self.outcomes()), (0, ["success"]), r.stderr)
+                self.assertEqual((self.t / "plan.json.count").read_text(), "1")
+                self.assertFalse(self.results[0]["pre_review_grade"]["passed_required"])
+                self.assertEqual(self.results[0]["agent"]["cost_usd"], 2.0)
+                self.assertIn("1 of 1 planned runs usable, 0 not counted, 0 interrupted", (out / "report.md").read_text())
+                self.assertEqual(list((self.t / "work").iterdir()), [])  # a later run could find the solution there
+                self.assertEqual({p.name for p in (out / "run-001").iterdir() if "grade" not in p.name},
+                                 {"agent-code.bundle", "result.json", "session", "transcript.jsonl"})
+            time.sleep(1)
+
+    def test_resume_writes_the_report_a_stop_just_after_grading_left_out(self):
+        self.run_eval("--variant", "outcome-oriented")
+        for name in ("report.md", "summary.md"):
+            (self.out / name).unlink()
+        saved = self.out / "run-001/ungraded.json"
+        saved.write_text(json.dumps({"rec": {}, "commits": {}, "leftovers": []}))
+        r = self.run_eval("--resume", str(self.out))
+        self.assertEqual((r.returncode, self.outcomes()), (0, ["success"]), r.stderr)
+        self.assertTrue((self.out / "report.md").exists() and not saved.exists())
+
+    def test_resume_after_grading_still_refuses_another_cli_for_the_remaining_runs(self):
+        grading = self.t / "grading"
+        self.write_case(graders=[{"name": "g", "run": f"[ -e {grading} ] || {{ touch {grading}; sleep 3; }}"}])
+        p = self.start("--variant", "outcome-oriented", "--runs", "2")
+        deadline = time.time() + 30
+        while not grading.exists() and time.time() < deadline:
+            time.sleep(0.05)
+        p.kill()
+        p.communicate()
+        (self.t / "plan.json.version").write_text("0.0.1")
+        r = self.run_eval("--resume", str(sorted((self.t / "out").glob("2*"))[-1]))
+        self.assertIn("0.0.0 (fake) → 0.0.1 (fake)", r.stderr)
+        self.assertEqual((r.returncode, self.outcomes()), (1, ["success"]))
+
+    def test_a_run_whose_commits_cannot_be_saved_is_still_graded(self):
+        self.git("checkout", "-q", "-b", "later", self.base)
+        self.git("commit", "-q", "--allow-empty", "-m", "newer base")
+        self.write_case(base_commit=self.git("rev-parse", "HEAD"))
+        r = self.run_eval("--variant", "outcome-oriented", plan={"default": "only-a-branch"})
+        self.assertIn("couldn't save the agent's commits", r.stdout)
+        self.assertEqual(self.results[0]["outcome"], {"class": "agent_failure", "reason": "failed criteria"})
+
+    def test_an_agent_that_applies_fixes_is_not_a_review(self):
+        self.run_eval("--variant", "outcome-oriented", plan={"default": "fix-agent"})
+        self.assertEqual(self.results[0]["agent"]["review_dispatches"], 0)
 
     def test_check_case(self):
         self.write_case(reference_repos=[{"name": "ref", "repo": str(self.t / "repo"), "commit": self.base}])

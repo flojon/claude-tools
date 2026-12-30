@@ -46,8 +46,14 @@ class Roles(unittest.TestCase):
                 ("Review axis: security", "", "review"),
                 ("Write spec and review it", "", "plan"),
                 ("Phase 5b round 2", "", "review"),
+                ("Apply review round 1 fixes", "Apply a triaged set of review fixes to an existing commit.", "implement"),
+                ("Round 2: address the reviewers' findings", "", "implement"),
+                ("ABC-1 resolve review comments", "", "implement"),
+                ("Round 3 targeted check", "Short, targeted review with a fresh context.", "review"),
+                ("Round 2 review of the applied fixes", "", "review"),
+                ("Apply the review checklist to the diff", "", "review"),
                 ("Land the PR", "", "land")):
-            self.assertEqual(M._role(M.Agent("k", description=description, prompt=prompt)), role, description)
+            self.assertEqual(M.role(M.Agent("k", description=description, prompt=prompt)), role, description)
 
 
 class Derived(unittest.TestCase):
