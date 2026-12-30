@@ -178,10 +178,12 @@ def role(a: Agent) -> str:
         phase = re.search(r"phase (\d[ab]?)", text, re.I)
         if phase and phase[1].lower() in PHASE_ROLES:
             return PHASE_ROLES[phase[1].lower()]
+        if re.match(r"\W*(?:recon|intake)\b", text, re.I):  # whatever it is to look at
+            return "orient"
         lead = re.match(r"\W*(?:(implement|fix)|(?:write|draft)\b.*\b(?:spec|plan)\b)", text, re.I)
         if lead:
             return "implement" if lead[1] else "plan"
-        for role, pat in (("review", r"review|\baxis\b"), ("implement", r"\bimplement(?!-ticket)"),
+        for role, pat in (("review", r"review|\baxis\b"), ("implement", r"(?<!-)\bimplement(?!-ticket)"),
                           ("plan", r"\b(?:spec|plan)\b"), ("land", r"\bland\b"),
                           ("orient", r"intake|recon\b|explore|investigate")):
             if re.search(pat, text, re.I):
@@ -307,10 +309,10 @@ def _repeats(agents: dict[str, Agent]) -> tuple[int, int]:
 
 # ------------------------------------------------------------------ the whole run
 
-def safe_measure(run_dir: Path, result_event: dict | None = None) -> dict:
+def safe_measure(run_dir: Path, result_event: dict | None = None, replay: bool = False) -> dict:
     """measure(), but an unforeseen record loses the measurements, not the run they belong to."""
     try:
-        return measure(run_dir, result_event)
+        return measure(run_dir, result_event, replay)
     except Exception as e:
         return {"error": f"{type(e).__name__}: {str(e)[:500]}"}
 
@@ -325,7 +327,8 @@ def session_tokens(run_dir: Path) -> dict | None:
         ("cache_read", "cache_read_input_tokens"), ("cache_write", "cache_creation_input_tokens"))} if usage else None
 
 
-def measure(run_dir: Path, result_event: dict | None = None) -> dict:
+def measure(run_dir: Path, result_event: dict | None = None, replay: bool = False) -> dict:
+    """`replay`: the run was given a finished implementation, so there is no implement stage and every edit follows from review."""
     agents, source = load_agents(run_dir)
     calls = [c for a in agents.values() for c in a.calls]
     subs = [a for a in agents.values() if a.key != "main"]
@@ -341,9 +344,14 @@ def measure(run_dir: Path, result_event: dict | None = None) -> dict:
     begin, end = agents["main"].start, agents["main"].end
     impl_marks = [c.at for c in edits] + [a.start for a in subs if a.role == "implement" and a.start is not None]
     t_impl = min(impl_marks, default=None)
-    after = [a for a in reviews if a.start is not None and t_impl is not None and a.start >= t_impl]
+    after = [a for a in reviews if a.start is not None and (replay or t_impl is not None and a.start >= t_impl)]
     t_review = min((a.start for a in after), default=None)
-    t_land = max((a.end for a in after), default=None) if after else max((c.end for c in edits if c.end), default=t_impl)
+    if replay:  # review begins with the first reviewer, or without one (self-review) with the first fix
+        t_impl = t_review = min((t for t in (t_impl, t_review) if t is not None), default=None)
+    last_edit = max((c.end for c in edits if c.end), default=t_impl)
+    t_land = max((a.end for a in after), default=None) if after else last_edit
+    if replay and after:  # fixes made after the last reviewer are review too, as they are without a reviewer
+        t_land = max(t_land, last_edit)
 
     def stage(at):
         if at is None or t_impl is None or at < t_impl:
