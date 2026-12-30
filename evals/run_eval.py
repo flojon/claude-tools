@@ -81,6 +81,9 @@ def build_fixture(case: dict, area: Path) -> Path:
     work = area / case.get("checkout_name", src.name)
     sh(["git", "init", "-q", "--bare", "-b", branch, str(origin)])
     sh(["git", "-C", str(src), "push", "-q", str(origin), f"{base}:refs/heads/{branch}"])
+    start = case.get("start")
+    if start:  # a replay: the branch an earlier run had when its review began. Into the origin, which keeps no reflog, so git doesn't say where it came from
+        sh(["git", "-C", str(origin), "fetch", "-q", "--no-write-fetch-head", start["bundle"], f'{START_REF}:refs/heads/{start["branch"]}'])
     sh(["git", "clone", "-q", str(origin), str(work)])
     sh(["git", "-C", str(work), "config", "user.name", "ks-eval"])
     sh(["git", "-C", str(work), "config", "user.email", "ks-eval@example.invalid"])
@@ -97,12 +100,10 @@ def build_fixture(case: dict, area: Path) -> Path:
         sh(["git", "init", "-q", str(dest)])
         sh(["git", "-C", src_ref, "push", "-q", str(dest), f"{commit}:refs/heads/reference"])
         sh(["git", "-C", str(dest), "checkout", "-q", "--detach", commit])
-    if start := case.get("start"):  # a replay: the branch an earlier run had when its review began
-        sh(["git", "-C", str(work), "fetch", "-q", start["bundle"], f'{START_REF}:refs/heads/{start["branch"]}'])
+    if start:
         sh(["git", "-C", str(work), "checkout", "-q", start["branch"]])
-        sh(["git", "-C", str(work), "push", "-q", "-u", "origin", start["branch"]])
-    for cmd in case.get("setup", []):
-        sh(["bash", "-c", cmd], cwd=work)
+    for cmd in case.get("setup", []):  # without the GitHub tokens: in a replay it runs beside code an agent wrote
+        sh(["bash", "-c", cmd], cwd=work, env=clean_env())
     return work
 
 
@@ -139,56 +140,69 @@ def commit_before(work: Path, base: str, when: float) -> str | None:
 # --------------------------------------------------------------------------- review replay
 
 START_REF = "refs/ks-eval/start"
-# Says where the work stands, not how to review it: that is what the variants differ in.
+# Says where the work stands, not whether, how much or how to review: that is what the variants differ in.
 REPLAY_PROMPT = """
 
 ---
 
-**This session continues earlier work.** A previous session implemented this ticket, with tests, on the branch `{branch}`. The branch is checked out here and pushed to `origin`. That session stopped before any review, and left no notes file and no PR. Don't implement the ticket again. Do the intake and recon you need for the acceptance checklist and the verify legs, then continue from the point where the skill has a finished implementation: review the branch's whole diff against `origin/{default_branch}` the way the skill says to, and land it. Report as you would for a full run.
+**This session continues earlier work.** A previous session implemented this ticket on the branch `{branch}`. The branch is checked out here and pushed to `origin`. That session stopped before any review, and left no notes file and no PR. Don't implement the ticket again. Do the intake and recon you need for the acceptance checklist and the verify legs, then go on with the step the skill has after implementation, and land the result. The change is what the branch adds to `origin/{default_branch}`. Report as you would for a full run.
 """
 
 
-def prepare_replay(source: Path, dest: Path, args) -> tuple[str, dict]:
-    """The manifest entry for replaying the review of `source`, a run-NNN directory of an earlier experiment.
+def read_sources(sources: list[str], args) -> dict:
+    """The runs to replay by the name each replay gets, or a refusal if one can't be replayed. Changes nothing."""
+    found = {}
+    for source in (Path(s).expanduser().resolve() for s in sources):
+        try:
+            old = json.loads((source / "result.json").read_text())
+            origin = json.loads((source.parent / "manifest.json").read_text())["cases"][old["case"]]
+        except (OSError, ValueError, KeyError) as e:
+            raise SystemExit(f"{source} isn't a finished run to replay (give a results/<timestamp>/run-NNN): {type(e).__name__}: {e}")
+        if origin.get("start"):
+            raise SystemExit(f"{source} is itself a replay; use the run it came from: {origin['start']['from']}")
+        commit, saved = (old.get("pre_review_grade") or {}).get("result_commit"), source / "agent-code.bundle"
+        if not commit or not saved.exists():
+            raise SystemExit(f"{source} has no saved code from before a review")
+        heads = [ln.split() for ln in sh(["git", "bundle", "list-heads", str(saved)]).stdout.splitlines()]
+        ref = next((name for sha, name in heads if sha == commit), None)
+        if not ref:
+            raise SystemExit(f"{saved} doesn't hold {commit[:12]}, the commit from before review")
+        case_dir, case, base = load_case(origin["dir"], args.cases_dir)
+        if base != origin["base_commit"]:
+            raise SystemExit(f'{source}: {old["case"]} has another base commit now ({base[:12]}, then {origin["base_commit"][:12]})')
+        name = f"{case_dir.name}@{source.parent.name}-{source.name}"
+        if name in found:
+            raise SystemExit(f"{source} is given twice")
+        # The work directory matters only if --keep left checkouts there, which hold the reviewed code.
+        found[name] = {"from": source, "commit": commit, "ref": ref, "case_dir": case_dir, "case": case, "base": base,
+                       "work_dir": str(Path(old["fixture"]).parent) if old.get("fixture") else None}
+    return found
+
+
+def prepare_replay(source: dict, dest: Path, args) -> dict:
+    """The manifest entry for replaying a review; `source` is from read_sources.
 
     Its code from before review goes into a bundle of its own: the agent's copy of the
     repo must not hold the reviewed version. It is graded here, once, because every
     run starts from it, and so that graders that can't run show up before anything is paid for.
     """
-    source = Path(source).expanduser().resolve()
-    try:
-        old = json.loads((source / "result.json").read_text())
-        origin = json.loads((source.parent / "manifest.json").read_text())["cases"][old["case"]]
-    except (OSError, ValueError, KeyError) as e:
-        raise SystemExit(f"{source} isn't a finished run to replay: {type(e).__name__}: {e}")
-    if origin.get("start"):
-        raise SystemExit(f"{source} is itself a replay; use the run it came from: {origin['start']['from']}")
-    commit = (old.get("pre_review_grade") or {}).get("result_commit")
-    saved = source / "agent-code.bundle"
-    if not commit or not saved.exists():
-        raise SystemExit(f"{source} has no saved code from before a review")
-    case_dir, case, base = load_case(origin["dir"], args.cases_dir)
-    if base != origin["base_commit"]:
-        raise SystemExit(f'{source}: {old["case"]} has another base commit now ({base[:12]}, then {origin["base_commit"][:12]})')
+    case_dir, case, base, commit = (source[k] for k in ("case_dir", "case", "base", "commit"))
     dest.mkdir(parents=True)
-    start = {"from": str(source), "commit": commit, "branch": f"{case_dir.name}-implementation", "bundle": str(dest / "start.bundle")}
-    ref = next((ln.split()[1] for ln in sh(["git", "bundle", "list-heads", str(saved)]).stdout.splitlines() if ln.split()[0] == commit), None)
-    if not ref:
-        raise SystemExit(f"{saved} doesn't hold {commit[:12]}, the commit from before review")
+    start = {"from": str(source["from"]), "work_dir": source["work_dir"], "commit": commit,
+             "branch": f"{case_dir.name}-implementation", "bundle": str(dest / "start.bundle")}
     Path(args.work_dir).expanduser().mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=AREA_PREFIX, dir=Path(args.work_dir).expanduser()) as t:
         repack = Path(t) / "repack.git"
         sh(["git", "init", "-q", "--bare", str(repack)])
         sh(["git", "-C", str(Path(case["repo"]).expanduser()), "push", "-q", str(repack), f"{base}:refs/heads/base"])
-        sh(["git", "-C", str(repack), "fetch", "-q", str(saved), f"{ref}:{START_REF}"])
+        sh(["git", "-C", str(repack), "fetch", "-q", str(source["from"] / "agent-code.bundle"), f'{source["ref"]}:{START_REF}'])
         sh(["git", "-C", str(repack), "bundle", "create", "-q", start["bundle"], START_REF, f"^{base}"])
         shutil.rmtree(repack)
         area = Path(t).resolve() / "a"
         area.mkdir()
         work = build_fixture({**case, "start": start}, area)
         start["grade"] = grade_commit(case, case_dir, work, dest, base, commit, "-start")
-    return f"{case_dir.name}@{source.parent.name}-{source.name}", {
-        "dir": str(case_dir), "base_commit": base, "content_hash": dir_hash(case_dir), "start": start}
+    return {"dir": str(case_dir), "base_commit": base, "content_hash": dir_hash(case_dir), "start": start}
 
 
 def print_start(name: str, start: dict):
@@ -200,10 +214,10 @@ def print_start(name: str, start: dict):
         print("  it already passes every required grader, so review can only keep or break it")
 
 
-def check_replay(source: str, args) -> bool:
+def check_replay(name: str, source: dict, args) -> bool:
     """Can the review of this run be replayed, and what is there for it to fix? Needs no agent."""
     out = Path(args.out).expanduser().resolve() / f"check-replay-{dt.datetime.now():%Y%m%d-%H%M%S-%f}"
-    name, entry = prepare_replay(source, out, args)
+    entry = prepare_replay(source, out, args)
     print_start(name, entry["start"])
     errors = entry["start"]["grade"]["grader_errors"]
     for n in errors:
@@ -243,6 +257,9 @@ def claude_tmp() -> Path:
     return Path(os.environ.get("CLAUDE_CODE_TMPDIR") or "/tmp") / f"claude-{os.getuid()}"
 
 
+STAMP_GLOB = "[0-9]" * 8 + "-" + "[0-9]" * 6 + "*"  # how results directories are named
+
+
 def hidden_paths(case: dict, case_dir: Path, out_dir: Path, area: Path, tmp: Path) -> list[str]:
     """What the agent must not read: the graders, the repos holding the real fix, all results, and what other runs left.
 
@@ -253,14 +270,17 @@ def hidden_paths(case: dict, case_dir: Path, out_dir: Path, area: Path, tmp: Pat
     """
     shared = shared_dirs()
     hide_parent = lambda d: d.parent.resolve() not in shared and not area.is_relative_to(d.parent.resolve())
-    paths = [d.parent if hide_parent(d) else d for d in (case_dir, out_dir)]
-    if not hide_parent(out_dir):
-        paths += [m.parent for m in out_dir.parent.glob("*/manifest.json")]
-    paths += [d for d in area.parent.glob(AREA_PREFIX + "*") if d != area]
+    replays = case.get("replays", [])
+    experiments = [out_dir, *(Path(r["from"]).parent for r in replays)]
+    paths = [d.parent if hide_parent(d) else d for d in (case_dir, *experiments)]
+    for d in experiments:
+        if not hide_parent(d):
+            paths += [m.parent for m in d.parent.glob("*/manifest.json")]
+            paths += [x for p in ("", "check-*") for x in d.parent.glob(f"{p}{STAMP_GLOB}")]  # checks and aborted experiments have no manifest
+    for work_dir in {area.parent, *(Path(r["work_dir"]) for r in replays if r.get("work_dir"))}:
+        paths += [d for d in work_dir.glob(AREA_PREFIX + "*") if d != area]
     if claude_tmp().is_dir() and not area.is_relative_to(claude_tmp().resolve()):
         paths.append(claude_tmp())
-    if case.get("start"):  # the run being replayed: its reviewed code, and what the graders said
-        paths.append(Path(case["start"]["from"]).parent)
     paths += [Path(r["repo"]).expanduser() for r in [case, *case.get("reference_repos", [])]]
     hidden = sorted({str(p.resolve()) for p in paths})
     if any(mine.is_relative_to(p) for p in hidden for mine in (area, tmp)):
@@ -357,7 +377,7 @@ def run_agent(case: dict, case_dir: Path, plugin_dir: Path, work: Path, tmp: Pat
             wall = time.monotonic() - started
             stop_group(proc)
     keep_session(run_dir, work)
-    agent = summarize_transcript(transcript, wall, timed_out, plugin_dir)
+    agent = summarize_transcript(transcript, wall, timed_out, plugin_dir, bool(case.get("start")))
     agent["exit_code"] = proc.returncode
     return agent
 
@@ -409,7 +429,7 @@ def blocked_by_plan(ev: dict, agent_ids: set) -> str | None:
     return None
 
 
-def summarize_transcript(path: Path, wall: float, timed_out: bool, plugin_dir: Path | None = None) -> dict:
+def summarize_transcript(path: Path, wall: float, timed_out: bool, plugin_dir: Path | None = None, replay: bool = False) -> dict:
     init = {}
     agents = skills = tool_calls = denied = 0
     review_ids = set()      # Agent/Task dispatches that look like a review
@@ -494,7 +514,7 @@ def summarize_transcript(path: Path, wall: float, timed_out: bool, plugin_dir: P
         "permission_denials": denied,
         "tokens": tokens,
         "final_message": (result.get("result") or "")[-4000:],
-        "behaviour": measure.safe_measure(path.parent, result),
+        "behaviour": measure.safe_measure(path.parent, result, replay),
     }
 
 
@@ -711,10 +731,11 @@ def load_case(name: str, cases_dir: str) -> tuple[Path, dict, str]:
 
 def load_cases(m: dict, args) -> dict:
     """An experiment's cases as its manifest names them, replays included."""
-    loaded = {}
+    loaded, replays = {}, [c["start"] for c in m["cases"].values() if c.get("start")]
     for name, c in m["cases"].items():
         case_dir, case, base = load_case(c["dir"], args.cases_dir)
-        loaded[name] = (case_dir, {**case, "start": c["start"]} if c.get("start") else case, base)
+        # Every run is kept from every replayed run's results: they can be about the same ticket.
+        loaded[name] = (case_dir, {**case, "replays": replays, **({"start": c["start"]} if c.get("start") else {})}, base)
     return loaded
 
 
@@ -870,7 +891,7 @@ def cli_version(args) -> str:
     return sh([args.claude, "--version"]).stdout.strip()
 
 
-def start_experiment(args, spec: dict) -> tuple[Path, dict]:
+def start_experiment(args, spec: dict, sources: dict) -> tuple[Path, dict]:
     out_dir = Path(args.out).expanduser().resolve() / dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     out_dir.mkdir(parents=True)
     vs = []
@@ -885,10 +906,8 @@ def start_experiment(args, spec: dict) -> tuple[Path, dict]:
         if case_dir.name in cases:
             raise SystemExit(f"two cases are both named {case_dir.name}")
         cases[case_dir.name] = {"dir": str(case_dir), "base_commit": base, "content_hash": dir_hash(case_dir)}
-    for i, source in enumerate(args.review_from or []):
-        name, entry = prepare_replay(source, out_dir / f"start-{i + 1}", args)
-        if name in cases:
-            raise SystemExit(f"{source} is given twice")
+    for i, (name, source) in enumerate(sources.items()):
+        entry = prepare_replay(source, out_dir / f"start-{i + 1}", args)
         print_start(name, entry["start"])
         if errors := entry["start"]["grade"]["grader_errors"]:
             raise SystemExit(f"graders that can't run: {', '.join(errors)}; logs in {out_dir / f'start-{i + 1}'}. No agent was started")
@@ -1012,8 +1031,9 @@ def main():
     else:
         if not args.case and not args.review_from:
             ap.error("give --case or --review-from")
+        sources = read_sources(args.review_from or [], args)
         if args.check_case:
-            return 0 if all([check_case(c, args) for c in args.case or []] + [check_replay(s, args) for s in args.review_from or []]) else 1
+            return 0 if all([check_case(c, args) for c in args.case or []] + [check_replay(n, s, args) for n, s in sources.items()]) else 1
         spec = json.loads(Path(args.experiment).read_text()) if args.experiment else {}
         args.variant = args.variant or spec.get("variants")
         if not args.variant:
@@ -1023,17 +1043,14 @@ def main():
                 setattr(args, key, spec.get(key, default))
         if args.dry_run:
             cases = {load_case(c, args.cases_dir)[0].name: load_case(c, args.cases_dir)[1] for c in args.case or []}
-            for s in map(lambda s: Path(s).expanduser().resolve(), args.review_from or []):
-                ticket = json.loads((s / "result.json").read_text())["case"]
-                old = json.loads((s.parent / "manifest.json").read_text())["cases"][ticket]
-                cases[f"{ticket}@{s.parent.name}-{s.name}"] = load_case(old["dir"], args.cases_dir)[1]
+            cases |= {n: s["case"] for n, s in sources.items()}
             plan = make_plan(list(cases), [v.partition("=")[0] for v in args.variant], args.runs, args.seed)
             for i, p in enumerate(plan, 1):
                 print(f'{i:3} rep {p["run"]} {p["case"]} / {p["variant"]}')
             print(f'{len(plan)} runs, at most ${sum(cases[p["case"]].get("max_budget_usd", args.max_budget_usd) for p in plan):.0f} '
                   "before replacements for infrastructure failures")
             return 0
-        out_dir, manifest = start_experiment(args, spec)
+        out_dir, manifest = start_experiment(args, spec, sources)
     done = run_experiment(out_dir, manifest, args)
     print((out_dir / "summary.md").read_text())
     print(f"report: {out_dir / 'report.md'}")

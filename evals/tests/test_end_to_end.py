@@ -1,4 +1,5 @@
 """The whole harness on a toy ticket, with fake_claude.py in place of the agent."""
+import copy
 import json
 import os
 import signal
@@ -11,6 +12,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 RUN = HERE.parent / "run_eval.py"
+sys.path.insert(0, str(HERE.parent))
+import report
 
 
 class EndToEnd(unittest.TestCase):
@@ -285,6 +288,7 @@ class EndToEnd(unittest.TestCase):
 
     def test_replay_starts_from_the_code_before_review(self):
         source, old = self.reviewed_run()
+        self.write_case(setup=[f'echo "[$GH_TOKEN]" >> {self.t / "tokens"}'])
         r = self.run_eval("--review-from", str(source), "--variant", "outcome-oriented", "--variant", "adaptive-reviews", "--keep",
                           "--out", str(self.t / "elsewhere"), plan={"default": "replay-misses", "This choice is yours": "replay-fixes"})
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -299,14 +303,20 @@ class EndToEnd(unittest.TestCase):
             has = lambda sha: subprocess.run(["git", "-C", str(work), "cat-file", "-e", sha], capture_output=True).returncode == 0
             self.assertTrue(has(before))
             self.assertFalse(has(after))  # the reviewed code would be the answer
-            self.assertEqual(subprocess.run(["git", "-C", str(work), "rev-parse", "--abbrev-ref", "HEAD", "origin/toy-implementation"],
-                                            capture_output=True, text=True).stdout.split()[0], "toy-implementation")
+            show = lambda repo, *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, check=True).stdout.strip()
+            self.assertEqual(show(work, "rev-parse", "--abbrev-ref", "HEAD"), "toy-implementation")
+            self.assertEqual(show(work, "rev-parse", "--abbrev-ref", "@{u}"), "origin/toy-implementation")
+            self.assertEqual(show(work.parent / "origin.git", "rev-parse", "toy-implementation"), before)  # it says the branch is pushed
+            for f in (*(work / ".git").rglob("*"), *(work.parent / "origin.git").rglob("*")):  # nor may git say where it came from
+                self.assertFalse(f.is_file() and any(s in f.read_bytes() for s in (b".bundle", b"refs/ks-eval", str(out).encode())), f)
         for run in map(json.loads, (self.t / "plan.json.settings").read_text().splitlines()[-2:]):
             prompt = run["argv"][run["argv"].index("-p") + 1]
             self.assertTrue(prompt.startswith("do it"))
             self.assertIn("`toy-implementation`", prompt)
             self.assertIn("`origin/main`", prompt)
-            self.assertTrue(any(source.is_relative_to(d) for d in run["settings"]["sandbox"]["filesystem"]["denyRead"]))
+            self.assertNotIn("whole diff", prompt)  # how much to review is up to the variant
+            self.assertIn(str(source.parent.parent), run["settings"]["sandbox"]["filesystem"]["denyRead"])  # with the experiments next to it
+        self.assertEqual(set((self.t / "tokens").read_text().split()), {"[]"})  # setup runs beside code an agent wrote
         text = (out / "report.md").read_text()
         self.assertIn(f"| {before[:12]} | {source} | fail: criteria |", text)
         self.assertIn("starts from the same finished code", text)
@@ -318,8 +328,17 @@ class EndToEnd(unittest.TestCase):
                 self.run_eval("--review-from", str(source), "--variant", "outcome-oriented", plan={"default": mode})
                 x = self.results[0]
                 self.assertEqual((x["outcome"]["class"], x["pre_review_grade"].get("same_tree_as_final")), (outcome, same))
-                self.assertEqual(x["agent"]["review_dispatches"] or x["agent"]["behaviour"]["reviewers"], 1)
+                b, text = x["agent"]["behaviour"], (self.out / "report.md").read_text()
+                self.assertEqual((b["reviewers"], b["cost_by_stage"]["implement"], b["edits_after_first_review"]), (1, 0, int(mode == "replay-fixes")))
+                report.remeasure(self.out)
+                self.assertEqual(json.loads((self.out / "run-001/result.json").read_text())["agent"]["behaviour"], b)
+                self.assertEqual("Review itself did turn failing code into passing code" in text, mode == "replay-fixes")
             time.sleep(1)
+        m = json.loads((self.out / "manifest.json").read_text())
+        m["cases"] |= {str(i): copy.deepcopy(next(iter(m["cases"].values()))) for i in range(4)}
+        text = report.build_report(m, self.results)
+        self.assertIn("1 ticket(s) with 5 starting points", text)
+        self.assertIn("not how the effect varies across tickets", text)
 
     def test_replay_stopped_while_grading_is_graded_on_resume(self):
         source, _ = self.reviewed_run()
@@ -344,18 +363,24 @@ class EndToEnd(unittest.TestCase):
     def test_replay_refuses_before_paying(self):
         source, _ = self.reviewed_run()
         (self.t / "plan.json.count").unlink()
-        self.assertIn("given twice", self.run_eval("--review-from", str(source), "--review-from", str(source), "--variant", "outcome-oriented").stderr)
-        time.sleep(1)
+        def refused(why, *sources):
+            for mode in ("--dry-run", "--retry-infra=0", "--check-case"):
+                r = self.run_eval(*(a for s in sources for a in ("--review-from", str(s))), "--variant", "outcome-oriented", mode)
+                self.assertIn(why, r.stderr, mode)
+                self.assertNotIn("Traceback", r.stderr)
+        refused("given twice", source, source)
+        refused("isn't a finished run", self.t)
         self.write_case(graders=[{"name": "g", "run": "no-such-command-xyz"}])
         r = self.run_eval("--review-from", str(source), "--variant", "outcome-oriented")
         self.assertIn("graders that can't run: g", r.stderr)
-        time.sleep(1)
-        self.assertIn("isn't a finished run", self.run_eval("--review-from", str(self.t), "--variant", "outcome-oriented").stderr)
         self.assertFalse((self.t / "plan.json.count").exists())  # no agent started
         self.write_case()
         time.sleep(1)
         self.run_eval("--variant", "outcome-oriented")  # nothing was reviewed in this one
-        self.assertIn("no saved code from before a review", self.run_eval("--review-from", str(self.out / "run-001"), "--check-case").stderr)
+        refused("no saved code from before a review", self.out / "run-001")
+        time.sleep(1)
+        self.run_eval("--review-from", str(source), "--variant", "outcome-oriented", plan={"default": "replay-fixes"})
+        refused("is itself a replay", self.out / "run-001")
 
     def test_check_and_dry_run_of_a_replay_start_no_agent(self):
         source, _ = self.reviewed_run()

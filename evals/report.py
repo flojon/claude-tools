@@ -170,12 +170,13 @@ def build_report(m: dict, results: list[dict], interrupted: int = 0) -> str:
     n_verdicts = len(m["comparisons"]) * len(METRICS) or 1
     verdicts = [(c, [compare(c, ok, k, margins, n_verdicts) for k in METRICS]) for c in m["comparisons"]]
 
+    starts = f' with {len(m["cases"])} starting points' if len(m["cases"]) > tickets(m) else ""
     L = [f'# Experiment: {m["name"]}', ""]
     if m.get("question"):
         L += [m["question"], ""]
     L += [f"**Data:** {len(done)} of {planned} planned runs usable, "
           f"{len(results) - len(ok)} not counted, {interrupted} interrupted. "
-          f'{len(m["cases"])} ticket(s), {m["runs"]} repetition(s) per variant.', ""]
+          f'{tickets(m)} ticket(s){starts}, {m["runs"]} repetition(s) per variant.', ""]
 
     L += ["## What the evidence supports", ""] + findings(m, verdicts, by, ok)
 
@@ -275,6 +276,11 @@ def build_report(m: dict, results: list[dict], interrupted: int = 0) -> str:
     return "\n".join(L)
 
 
+def tickets(m: dict) -> int:
+    """Several replays can start from the same ticket, and tell as little about other tickets as repetitions do."""
+    return len({c.get("dir", n) for n, c in m["cases"].items()})
+
+
 def findings(m, verdicts, by, ok) -> list[str]:
     L = []
     for c, vs in verdicts:
@@ -295,12 +301,15 @@ def findings(m, verdicts, by, ok) -> list[str]:
             L.append("  - It looks cheaper or faster, but there is no evidence that quality held.")
     L += ["", "**Limits on these conclusions**", ""]
     if ok and all(r["grade"].get("passed_required") for r in ok):
-        L.append("- Every usable run passed every required grader. These tickets can't show a quality gain, and only a large loss would show. Add harder tickets before concluding anything about quality.")
+        rescued = any((r.get("pre_review_grade") or {}).get("details") and not r["pre_review_grade"]["passed_required"] for r in ok)
+        L.append("- Every usable run passed every required grader. These tickets can't show a quality gain of one variant over another, and only a large loss would show. "
+                 "Add harder tickets before concluding anything about quality."
+                 + (" Review itself did turn failing code into passing code: see *What review changed*." if rescued else ""))
     if any(c.get("start") for c in m["cases"].values()):
         L.append("- Review replays: every run of such a ticket starts from the same finished code. They show what review does to that code, not what a variant "
                  "achieves on a whole ticket, and their cost and time leave out the implementation.")
-    if len(m["cases"]) < 5:
-        L.append(f'- {len(m["cases"])} ticket(s): the intervals cover run-to-run variation on these tickets, not how the effect varies across tickets.')
+    if tickets(m) < 5:
+        L.append(f'- {tickets(m)} ticket(s): the intervals cover run-to-run variation on these tickets, not how the effect varies across tickets.')
     lost = {v: n for v in by if (n := sum(p["variant"] == v for p in m["plan"]) - len(by[v]))}
     if lost:
         L.append("- Planned runs without a usable result: " + ", ".join(f"{k} {n}" for k, n in lost.items())
@@ -368,11 +377,12 @@ def write_report(out_dir: Path) -> Path:
 
 def remeasure(out_dir: Path):
     import measure
+    replays = {n for n, c in json.loads((out_dir / "manifest.json").read_text())["cases"].items() if c.get("start")}
     for r in load_results(out_dir):
         d = out_dir / r["dir"]
         if r.get("agent") and (d / "transcript.jsonl").exists():
             result = [e for e in measure._events(d / "transcript.jsonl") if e.get("type") == "result"]
-            r["agent"]["behaviour"] = measure.safe_measure(d, result[-1] if result else None)
+            r["agent"]["behaviour"] = measure.safe_measure(d, result[-1] if result else None, r["case"] in replays)
             (d / "result.json").write_text(json.dumps(r, indent=2))
 
 

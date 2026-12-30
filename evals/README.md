@@ -81,10 +81,19 @@ python3 evals/run_eval.py --review-from evals/results/<timestamp>/run-001 \
 It can be repeated, and combined with `--case`, `--runs` and `--experiment`. It works for a run that has an `agent-code.bundle` and was graded before review.
 
 - **Fixture:** as in any run, plus the earlier code on a branch named `<ticket>-implementation`, checked out and pushed. The reviewed version isn't in the repo.
-- **Agent:** it gets the ticket's own prompt and a note that an earlier session implemented the ticket, so it should continue at review. It still does its own intake and lands the result, so it costs somewhat more than the reviewers alone. The note doesn't say how to review; that is what the variants differ in.
+- **Agent:** it gets the ticket's own prompt and a note that an earlier session implemented the ticket, so it should go on with the step after implementation. It still does its own intake and lands the result, so it costs somewhat more than the reviewers alone. The note doesn't say whether or how to review; that is what the variants differ in.
 - **Grading:** the starting code is graded once, before any agent starts. If a grader can't run, the experiment stops there, at no cost. Each run's final commit is then compared with that grade, under *What review changed* in the report. A run that changes nothing keeps the starting grade.
 
+- **Stages:** a replay has no implement stage. Everything from the first reviewer to the last is review, fixes in between included. Without a reviewer, it is everything from the first fix to the last.
+
 Reviewers must get a problem fixed, not just mention it, for the graders to notice.
+
+Two comparisons change meaning in a replay:
+
+- `self-review` is a fresh agent reading code it didn't write. That is closer to an independent review than in a full run, where the author checks its own work. So `independent-review.json` can look worse for independent reviewers than it is.
+- Variants that differ in who implements, such as `adaptive-delegation`, have nothing left to differ in. Leave them out: their comparisons say nothing here and make every other verdict stricter.
+
+The starting code is the newest commit from before the first reviewer started, so work that wasn't committed by then is missing from it.
 
 Choose starting points with care. Code that fails a hidden test shows whether review rescues it, and says nothing about how often such failures happen. Only code that already passes can show review breaking something.
 

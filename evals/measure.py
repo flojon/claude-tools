@@ -307,10 +307,10 @@ def _repeats(agents: dict[str, Agent]) -> tuple[int, int]:
 
 # ------------------------------------------------------------------ the whole run
 
-def safe_measure(run_dir: Path, result_event: dict | None = None) -> dict:
+def safe_measure(run_dir: Path, result_event: dict | None = None, replay: bool = False) -> dict:
     """measure(), but an unforeseen record loses the measurements, not the run they belong to."""
     try:
-        return measure(run_dir, result_event)
+        return measure(run_dir, result_event, replay)
     except Exception as e:
         return {"error": f"{type(e).__name__}: {str(e)[:500]}"}
 
@@ -325,7 +325,8 @@ def session_tokens(run_dir: Path) -> dict | None:
         ("cache_read", "cache_read_input_tokens"), ("cache_write", "cache_creation_input_tokens"))} if usage else None
 
 
-def measure(run_dir: Path, result_event: dict | None = None) -> dict:
+def measure(run_dir: Path, result_event: dict | None = None, replay: bool = False) -> dict:
+    """`replay`: the run was given a finished implementation, so there is no implement stage and every edit follows from review."""
     agents, source = load_agents(run_dir)
     calls = [c for a in agents.values() for c in a.calls]
     subs = [a for a in agents.values() if a.key != "main"]
@@ -341,8 +342,10 @@ def measure(run_dir: Path, result_event: dict | None = None) -> dict:
     begin, end = agents["main"].start, agents["main"].end
     impl_marks = [c.at for c in edits] + [a.start for a in subs if a.role == "implement" and a.start is not None]
     t_impl = min(impl_marks, default=None)
-    after = [a for a in reviews if a.start is not None and t_impl is not None and a.start >= t_impl]
+    after = [a for a in reviews if a.start is not None and (replay or t_impl is not None and a.start >= t_impl)]
     t_review = min((a.start for a in after), default=None)
+    if replay:  # review begins with the first reviewer, or without one (self-review) with the first fix
+        t_impl = t_review = min((t for t in (t_impl, t_review) if t is not None), default=None)
     t_land = max((a.end for a in after), default=None) if after else max((c.end for c in edits if c.end), default=t_impl)
 
     def stage(at):

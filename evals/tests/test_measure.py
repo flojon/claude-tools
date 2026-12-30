@@ -157,5 +157,48 @@ class WholeRun(unittest.TestCase):
         self.assertEqual(b["verification"]["test_after_last_edit"], "fail", "an unknown directory counts")
 
 
+class Replay(unittest.TestCase):
+    """In a replay the implementation is there from the start, so no edit comes before review."""
+
+    def measure(self, *events, replay=True):
+        """Each event is ("edit", minute) by the main agent or (role description, start, end) for a subagent."""
+        at = lambda minute: f"2026-01-01T00:{minute:02}:00Z"
+        use = lambda mid: {"id": mid, "model": "m", "usage": {"input_tokens": 0, "output_tokens": 10}}
+        main, n = [(0, {"type": "assistant", "timestamp": at(0), "message": {"content": [], **use("m0")}}),
+                   (50, {"type": "assistant", "timestamp": at(50), "message": {"content": [], **use("m50")}})], 0
+        with tempfile.TemporaryDirectory() as t:
+            subs = Path(t) / "session/subagents"
+            subs.mkdir(parents=True)
+            (Path(t) / "transcript.jsonl").write_text(json.dumps({"type": "system", "cwd": "/w/repo"}) + "\n")
+            for name, start, *end in events:
+                n += 1
+                tool = {"name": "Agent", "input": {"description": name, "prompt": ""}} if end else {"name": "Edit", "input": {"file_path": "/w/repo/a.py"}}
+                main += [(start, {"type": "assistant", "timestamp": at(start), "message": {"content": [{"type": "tool_use", "id": f"t{n}", **tool}], **use(f"m{n}")}}),
+                         ((end or [start])[0], {"type": "user", "timestamp": at((end or [start])[0]), "message": {"content": [{"type": "tool_result", "tool_use_id": f"t{n}", "content": "ok"}]}})]
+                if end:
+                    (subs / f"agent-{n}.meta.json").write_text(json.dumps({"toolUseId": f"t{n}", "description": name}))
+                    (subs / f"agent-{n}.jsonl").write_text("".join(json.dumps(
+                        {"type": "assistant", "timestamp": at(m), "message": {"content": [], **use(f"s{n}-{m}")}}) + "\n" for m in (start, end[0])))
+            (Path(t) / "session/main.jsonl").write_text("".join(json.dumps(e) + "\n" for _, e in sorted(main, key=lambda x: x[0])))
+            return M.measure(Path(t), {"modelUsage": {"m": {"costUSD": 1.0, "outputTokens": 100}}}, replay)
+
+    def test_review_and_its_fixes_are_not_booked_as_implementation(self):
+        b = self.measure(("Review round 1", 10, 20), ("edit", 25), ("Apply review fixes", 26, 28), ("Review round 2", 30, 40))
+        self.assertEqual(b["stage_minutes"], {"orient": 10.0, "implement": 0.0, "review": 30.0, "land": 10.0})
+        self.assertEqual((b["cost_by_stage"]["implement"], b["edits_after_first_review"], b["implementation_delegated"]), (0, 1, False))
+        self.assertGreater(b["cost_by_stage"]["review"], 0)
+
+    def test_without_reviewers_the_fixes_are_the_review(self):
+        b = self.measure(("edit", 10), ("edit", 20))
+        self.assertEqual(b["stage_minutes"], {"orient": 10.0, "implement": 0.0, "review": 10.0, "land": 30.0})
+
+    def test_a_replay_that_changes_nothing(self):
+        self.assertEqual(self.measure()["stage_minutes"], {"orient": 50.0, "implement": 0.0, "review": 0.0, "land": 0.0})
+
+    def test_ordinary_runs_keep_their_stages(self):
+        b = self.measure(("Review the design", 5, 6), ("edit", 10), ("Review round 1", 20, 30), replay=False)
+        self.assertEqual(b["stage_minutes"], {"orient": 10.0, "implement": 10.0, "review": 10.0, "land": 20.0})
+
+
 if __name__ == "__main__":
     unittest.main()

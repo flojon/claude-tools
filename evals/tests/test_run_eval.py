@@ -39,6 +39,22 @@ class HiddenPaths(Tmp):
         self.assertLessEqual({str(self.t / "old"), str(self.t / "new")}, set(hidden))
         self.assertNotIn(str(self.t / "unrelated"), hidden)
 
+    def test_unfinished_experiments_and_checks_in_a_shared_directory_are_hidden(self):
+        names = {"20260101-101010", "check-toy-20260101-101010", "check-replay-20260101-101010-123456"}
+        for name in names | {"check-in"}:
+            (self.t / name).mkdir()
+        with mock.patch.object(R, "shared_dirs", lambda: {self.t}):
+            hidden = self.hidden("/c/cases/x", self.t / "new")
+        self.assertLessEqual({str(self.t / n) for n in names}, set(hidden))
+        self.assertNotIn(str(self.t / "check-in"), hidden)
+
+    def test_everything_next_to_a_replayed_run_is_hidden(self):
+        kept = self.t / "other-work/run-kept"
+        kept.mkdir(parents=True)
+        case = {"repo": "/home/x/src/r", "replays": [{"from": "/y/results/20260101-101010/run-001", "work_dir": str(kept.parent)}]}
+        hidden = R.hidden_paths(case, Path("/c/cases/x"), Path("/x/results/1"), Path("/home/x/.cache/checkouts/run-a"), Path("/tmp/ks-a"))
+        self.assertLessEqual({"/y/results", str(kept)}, set(hidden))
+
     def test_ordinary_parents_are_hidden(self):
         self.assertLessEqual({"/c/cases", "/x/results", "/home/x/src/r"}, set(self.hidden("/c/cases/x", "/x/results/1")))
 

@@ -108,7 +108,9 @@ if mode == "review-fixes":
     git("commit", "-qa", "--amend", "-m", "implement, reviewed")  # orphans the pre-review commit
     rec(main, "user", [{"type": "tool_result", "tool_use_id": "e2", "content": "ok"}])
 if mode == "replay-fixes":
+    rec(main, "assistant", [{"type": "tool_use", "id": "e3", "name": "Edit", "input": {"file_path": os.path.abspath("answer.py")}}], U, "m4")
     write(42, "fix what review found")
+    rec(main, "user", [{"type": "tool_result", "tool_use_id": "e3", "content": "ok"}])
 if mode == "only-a-branch":  # at an old commit, so there is nothing new to save
     git("checkout", "-q", "main")
     git("reset", "-q", "--hard", "origin/main")
