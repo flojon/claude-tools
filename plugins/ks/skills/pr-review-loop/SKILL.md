@@ -60,6 +60,10 @@ A round subagent's first step is reconstructing round history from disk, not mem
 
    **Reviewers must not re-run the full suite.** N reviewers each running the matrix is N-1 redundant runs of a result already in hand, and on a loaded machine it is what makes timing-sensitive tests flake and builds crawl. What a reviewer should run is small and targeted: a throwaway probe that proves one finding, or a filtered run of the tests their finding touches.
 
+   The round takes as long as its slowest reviewer, so every reviewer brief carries this budget, copied as written:
+
+   > **Run budget:** reading is the default. You may make at most two runs in total, each to settle one specific finding that reading leaves open: a throwaway probe, a single mutation, or a filtered test run. Give each command a timeout, and stop running things 10 minutes after your first run starts. When the budget is spent, report what is still open at lower confidence, with the one run that would settle it.
+
    Write any probe file with a heredoc or the Write tool, never a bare redirect that can block on stdin — one that does not terminate hangs the round with nothing to show for it.
 
    **Separate moved code from changed code** on a diff that removes lines, also once, before reviewers start. A refactor that moves a function reads in the diff as a deletion plus an addition, and reviewers then spend the round on code that only changed place:
