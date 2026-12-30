@@ -48,6 +48,13 @@ class HiddenPaths(Tmp):
         self.assertLessEqual({str(self.t / n) for n in names}, set(hidden))
         self.assertNotIn(str(self.t / "check-in"), hidden)
 
+    def test_every_case_knows_every_replayed_run(self):
+        a, b = {"from": "/y/1/run-001"}, {"from": "/y/2/run-001"}
+        m = {"cases": {"plain": {"dir": "x"}, "x@1": {"dir": "x", "start": a}, "x@2": {"dir": "x", "start": b}}}
+        with mock.patch.object(R, "load_case", lambda name, cases_dir: (Path(name), {}, "base")):
+            cases = R.load_cases(m, mock.Mock())
+        self.assertEqual([c["replays"] for _, c, _ in cases.values()], [[a, b]] * 3)
+
     def test_everything_next_to_a_replayed_run_is_hidden(self):
         kept = self.t / "other-work/run-kept"
         kept.mkdir(parents=True)

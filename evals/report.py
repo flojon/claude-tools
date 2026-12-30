@@ -170,6 +170,7 @@ def build_report(m: dict, results: list[dict], interrupted: int = 0) -> str:
     n_verdicts = len(m["comparisons"]) * len(METRICS) or 1
     verdicts = [(c, [compare(c, ok, k, margins, n_verdicts) for k in METRICS]) for c in m["comparisons"]]
 
+    one = kind_of_case(m)
     starts = f' with {len(m["cases"])} starting points' if len(m["cases"]) > tickets(m) else ""
     L = [f'# Experiment: {m["name"]}', ""]
     if m.get("question"):
@@ -181,7 +182,7 @@ def build_report(m: dict, results: list[dict], interrupted: int = 0) -> str:
     L += ["## What the evidence supports", ""] + findings(m, verdicts, by, ok)
 
     L += ["## Comparisons", "",
-          "Treatment against control, paired within ticket and repetition. Cost and time are relative; success is in percentage points. "
+          f"Treatment against control, paired within {one} and repetition. Cost and time are relative; success is in percentage points. "
           f"Intervals are 95%; `better` and `worse` also survive correction for {n_verdicts} verdicts.", ""]
     rows = []
     for c, vs in verdicts:
@@ -191,7 +192,7 @@ def build_report(m: dict, results: list[dict], interrupted: int = 0) -> str:
                          f'{v["ci"][0]:+.0f} to {v["ci"][1]:+.0f}{u}' if "ci" in v else "–",
                          ", ".join(f"{k} {x:+.0f}{u}" for k, x in v["by_case"].items()) or "–",
                          v["verdict"] + (f' ({v["why"]})' if v["why"] else "")])
-    L += table(["comparison", "metric", "blocks", "effect", "95% interval", "by ticket", "verdict"], rows)
+    L += table(["comparison", "metric", "blocks", "effect", "95% interval", f"by {one}", "verdict"], rows)
 
     L += ["## Quality against cost and time", "", "Median [min–max] over usable runs. Cost per success divides everything spent on usable runs, failed ones included, by the successes.", ""]
     rows = []
@@ -242,6 +243,9 @@ def build_report(m: dict, results: list[dict], interrupted: int = 0) -> str:
 
     L += ["### Where time and money go", "",
           "Stages: orient until the first source edit or implementation dispatch, implement until the first reviewer starts, review until the last one returns, then land. "
+          + ("But a replay has no implement stage: review is everything from the first reviewer or edit to the last. What the main agent reads "
+             "before its first fix counts as orient, so compare variants on total cost and time, not on the review stage. "
+             if any(c.get("start") for c in m["cases"].values()) else "") +
           "The dollar split shares out each model's reported cost by token weight, so it is an estimate.", ""]
     for title, key, names, digits in (("Minutes by stage", "stage_minutes", ("orient", "implement", "review", "land"), 1),
                                       ("Dollars by stage", "cost_by_stage", ("orient", "implement", "review", "land"), 2),
@@ -281,6 +285,10 @@ def tickets(m: dict) -> int:
     return len({c.get("dir", n) for n, c in m["cases"].items()})
 
 
+def kind_of_case(m: dict) -> str:
+    return "starting point" if len(m["cases"]) > tickets(m) else "ticket"
+
+
 def findings(m, verdicts, by, ok) -> list[str]:
     L = []
     for c, vs in verdicts:
@@ -296,15 +304,14 @@ def findings(m, verdicts, by, ok) -> list[str]:
         for v in vs:
             signs = {x > 0 for x in v["by_case"].values() if x}
             if len(signs) > 1:
-                L.append(f'  - {v["metric"]} moved in opposite directions on different tickets; see the table.')
+                L.append(f'  - {v["metric"]} moved in opposite directions on different {kind_of_case(m)}s; see the table.')
         if s["verdict"] == "inconclusive" and any(v["verdict"].endswith("better") for v in (cost, time)):
             L.append("  - It looks cheaper or faster, but there is no evidence that quality held.")
     L += ["", "**Limits on these conclusions**", ""]
     if ok and all(r["grade"].get("passed_required") for r in ok):
-        rescued = any((r.get("pre_review_grade") or {}).get("details") and not r["pre_review_grade"]["passed_required"] for r in ok)
         L.append("- Every usable run passed every required grader. These tickets can't show a quality gain of one variant over another, and only a large loss would show. "
                  "Add harder tickets before concluding anything about quality."
-                 + (" Review itself did turn failing code into passing code: see *What review changed*." if rescued else ""))
+                 + (" Review itself did turn failing code into passing code: see *What review changed*." if any(map(rescued, ok)) else ""))
     if any(c.get("start") for c in m["cases"].values()):
         L.append("- Review replays: every run of such a ticket starts from the same finished code. They show what review does to that code, not what a variant "
                  "achieves on a whole ticket, and their cost and time leave out the implementation.")
@@ -329,13 +336,25 @@ def findings(m, verdicts, by, ok) -> list[str]:
     return L + [""]
 
 
+def _before(r: dict) -> bool | None:
+    """Whether the code passed before review; None if that isn't known, for example because a grader couldn't run."""
+    g = r.get("pre_review_grade") or {}
+    if g.get("passed_required"):
+        return True
+    return False if any(d["required"] and d["status"] == "fail" for d in g.get("details", {}).values()) else None
+
+
+def rescued(r: dict) -> bool:
+    return _before(r) is False and r["grade"]["passed_required"]
+
+
 def review_value(by, labels) -> list[str]:
     """What happened to the hidden graders between the first reviewer starting and the end of the same run."""
     rows = []
     for v in labels:
-        pairs = [(r["pre_review_grade"], r["grade"]) for r in by[v] if (r.get("pre_review_grade") or {}).get("details")]
+        pairs = [(r["pre_review_grade"], r["grade"]) for r in by[v] if _before(r) is not None]
         if pairs:
-            fixed = sum(not a["passed_required"] and b["passed_required"] for a, b in pairs)
+            fixed = sum(map(rescued, by[v]))
             broke = sum(a["passed_required"] and not b["passed_required"] for a, b in pairs)
             same = sum(bool(a.get("same_tree_as_final")) for a, _ in pairs)
             rows.append([v, len(pairs), fixed, broke, len(pairs) - fixed - broke, same])

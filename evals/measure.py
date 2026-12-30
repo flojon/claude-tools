@@ -178,10 +178,12 @@ def role(a: Agent) -> str:
         phase = re.search(r"phase (\d[ab]?)", text, re.I)
         if phase and phase[1].lower() in PHASE_ROLES:
             return PHASE_ROLES[phase[1].lower()]
+        if re.match(r"\W*(?:recon|intake)\b", text, re.I):  # whatever it is to look at
+            return "orient"
         lead = re.match(r"\W*(?:(implement|fix)|(?:write|draft)\b.*\b(?:spec|plan)\b)", text, re.I)
         if lead:
             return "implement" if lead[1] else "plan"
-        for role, pat in (("review", r"review|\baxis\b"), ("implement", r"\bimplement(?!-ticket)"),
+        for role, pat in (("review", r"review|\baxis\b"), ("implement", r"(?<!-)\bimplement(?!-ticket)"),
                           ("plan", r"\b(?:spec|plan)\b"), ("land", r"\bland\b"),
                           ("orient", r"intake|recon\b|explore|investigate")):
             if re.search(pat, text, re.I):
@@ -346,7 +348,10 @@ def measure(run_dir: Path, result_event: dict | None = None, replay: bool = Fals
     t_review = min((a.start for a in after), default=None)
     if replay:  # review begins with the first reviewer, or without one (self-review) with the first fix
         t_impl = t_review = min((t for t in (t_impl, t_review) if t is not None), default=None)
-    t_land = max((a.end for a in after), default=None) if after else max((c.end for c in edits if c.end), default=t_impl)
+    last_edit = max((c.end for c in edits if c.end), default=t_impl)
+    t_land = max((a.end for a in after), default=None) if after else last_edit
+    if replay and after:  # fixes made after the last reviewer are review too, as they are without a reviewer
+        t_land = max(t_land, last_edit)
 
     def stage(at):
         if at is None or t_impl is None or at < t_impl:

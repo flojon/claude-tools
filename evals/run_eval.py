@@ -163,11 +163,17 @@ def read_sources(sources: list[str], args) -> dict:
         commit, saved = (old.get("pre_review_grade") or {}).get("result_commit"), source / "agent-code.bundle"
         if not commit or not saved.exists():
             raise SystemExit(f"{source} has no saved code from before a review")
-        heads = [ln.split() for ln in sh(["git", "bundle", "list-heads", str(saved)]).stdout.splitlines()]
+        try:
+            heads = [ln.split() for ln in sh(["git", "bundle", "list-heads", str(saved)]).stdout.splitlines()]
+        except RuntimeError as e:
+            raise SystemExit(f"{saved} can't be read: {e}")
         ref = next((name for sha, name in heads if sha == commit), None)
         if not ref:
             raise SystemExit(f"{saved} doesn't hold {commit[:12]}, the commit from before review")
-        case_dir, case, base = load_case(origin["dir"], args.cases_dir)
+        try:
+            case_dir, case, base = load_case(origin["dir"], args.cases_dir)
+        except (OSError, ValueError, KeyError, RuntimeError) as e:
+            raise SystemExit(f"{source}: its case can't be loaded: {type(e).__name__}: {e}")
         if base != origin["base_commit"]:
             raise SystemExit(f'{source}: {old["case"]} has another base commit now ({base[:12]}, then {origin["base_commit"][:12]})')
         name = f"{case_dir.name}@{source.parent.name}-{source.name}"
@@ -195,7 +201,11 @@ def prepare_replay(source: dict, dest: Path, args) -> dict:
         repack = Path(t) / "repack.git"
         sh(["git", "init", "-q", "--bare", str(repack)])
         sh(["git", "-C", str(Path(case["repo"]).expanduser()), "push", "-q", str(repack), f"{base}:refs/heads/base"])
-        sh(["git", "-C", str(repack), "fetch", "-q", str(source["from"] / "agent-code.bundle"), f'{source["ref"]}:{START_REF}'])
+        saved = source["from"] / "agent-code.bundle"
+        try:
+            sh(["git", "-C", str(repack), "fetch", "-q", str(saved), f'{source["ref"]}:{START_REF}'])
+        except RuntimeError as e:
+            raise SystemExit(f"{saved} can't be read: {e}")
         sh(["git", "-C", str(repack), "bundle", "create", "-q", start["bundle"], START_REF, f"^{base}"])
         shutil.rmtree(repack)
         area = Path(t).resolve() / "a"
@@ -891,6 +901,16 @@ def cli_version(args) -> str:
     return sh([args.claude, "--version"]).stdout.strip()
 
 
+def get_comparisons(spec: dict, labels: list[str]) -> list[dict]:
+    comparisons = spec.get("comparisons") or [
+        {"name": f"{v} vs {labels[0]}", "treatment": [v], "control": [labels[0]]} for v in labels[1:]]
+    for c in comparisons:
+        missing = {*c["treatment"], *c["control"]} - set(labels)
+        if missing:
+            raise SystemExit(f'comparison {c["name"]!r} uses variants that aren\'t in this experiment: {", ".join(sorted(missing))}')
+    return comparisons
+
+
 def start_experiment(args, spec: dict, sources: dict) -> tuple[Path, dict]:
     out_dir = Path(args.out).expanduser().resolve() / dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     out_dir.mkdir(parents=True)
@@ -912,12 +932,6 @@ def start_experiment(args, spec: dict, sources: dict) -> tuple[Path, dict]:
         if errors := entry["start"]["grade"]["grader_errors"]:
             raise SystemExit(f"graders that can't run: {', '.join(errors)}; logs in {out_dir / f'start-{i + 1}'}. No agent was started")
         cases[name] = entry
-    comparisons = spec.get("comparisons") or [
-        {"name": f"{v} vs {labels[0]}", "treatment": [v], "control": [labels[0]]} for v in labels[1:]]
-    for c in comparisons:
-        missing = {*c["treatment"], *c["control"]} - set(labels)
-        if missing:
-            raise SystemExit(f'comparison {c["name"]!r} uses variants that aren\'t in this experiment: {", ".join(sorted(missing))}')
     manifest = {
         "name": spec.get("name", "ad hoc"), "question": spec.get("question"),
         "created": dt.datetime.now().isoformat(timespec="seconds"),
@@ -926,7 +940,7 @@ def start_experiment(args, spec: dict, sources: dict) -> tuple[Path, dict]:
         "retry_infra": args.retry_infra, "margins": spec.get("margins", {}),
         "claude_version": cli_version(args),
         "harness_commit": sh(["git", "-C", str(REPO_ROOT), "describe", "--always", "--dirty"], check=False).stdout.strip(),
-        "variants": vs, "cases": cases, "comparisons": comparisons,
+        "variants": vs, "cases": cases, "comparisons": get_comparisons(spec, labels),
         "plan": make_plan(list(cases), labels, args.runs, args.seed),
     }
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
@@ -1041,10 +1055,12 @@ def main():
         for key, default in (("runs", 1), ("seed", 0), ("model", None), ("effort", None)):
             if getattr(args, key) is None:
                 setattr(args, key, spec.get(key, default))
+        labels = [v.partition("=")[0] for v in args.variant]
+        get_comparisons(spec, labels)  # refuses a mismatch before anything is graded
         if args.dry_run:
             cases = {load_case(c, args.cases_dir)[0].name: load_case(c, args.cases_dir)[1] for c in args.case or []}
             cases |= {n: s["case"] for n, s in sources.items()}
-            plan = make_plan(list(cases), [v.partition("=")[0] for v in args.variant], args.runs, args.seed)
+            plan = make_plan(list(cases), labels, args.runs, args.seed)
             for i, p in enumerate(plan, 1):
                 print(f'{i:3} rep {p["run"]} {p["case"]} / {p["variant"]}')
             print(f'{len(plan)} runs, at most ${sum(cases[p["case"]].get("max_budget_usd", args.max_budget_usd) for p in plan):.0f} '

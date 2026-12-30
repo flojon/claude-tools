@@ -52,6 +52,9 @@ class Roles(unittest.TestCase):
                 ("Round 3 targeted check", "Short, targeted review with a fresh context.", "review"),
                 ("Round 2 review of the applied fixes", "", "review"),
                 ("Apply the review checklist to the diff", "", "review"),
+                ("Recon the toy-implementation branch", "", "orient"),
+                ("Recon before the review", "", "orient"),
+                ("Check the state of toy-implementation", "", "other"),
                 ("Land the PR", "", "land")):
             self.assertEqual(M.role(M.Agent("k", description=description, prompt=prompt)), role, description)
 
@@ -191,6 +194,15 @@ class Replay(unittest.TestCase):
     def test_without_reviewers_the_fixes_are_the_review(self):
         b = self.measure(("edit", 10), ("edit", 20))
         self.assertEqual(b["stage_minutes"], {"orient": 10.0, "implement": 0.0, "review": 10.0, "land": 30.0})
+
+    def test_fixes_after_the_last_reviewer_are_review_in_every_variant(self):
+        with_reviewer = self.measure(("Review round 1", 10, 20), ("edit", 22), ("edit", 40))
+        without = self.measure(("edit", 22), ("edit", 40))
+        self.assertEqual([b["stage_minutes"]["land"] for b in (with_reviewer, without)], [10.0, 10.0])
+
+    def test_looking_around_does_not_start_the_review(self):
+        b = self.measure(("Recon the toy-implementation branch", 2, 5), ("Review round 1", 20, 30))
+        self.assertEqual((b["stage_minutes"]["orient"], b["reviewers"]), (20.0, 1))
 
     def test_a_replay_that_changes_nothing(self):
         self.assertEqual(self.measure()["stage_minutes"], {"orient": 50.0, "implement": 0.0, "review": 0.0, "land": 0.0})

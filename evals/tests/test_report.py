@@ -83,5 +83,17 @@ class Verdicts(unittest.TestCase):
         self.assertNotIn("left out", cost(rs[:-2])["why"])
 
 
+class Reviews(unittest.TestCase):
+    def reviewed(self, status):
+        grade = lambda st: {"passed_required": st == "pass", "details": {"g": {"required": True, "status": st}}}
+        return {"variant": "v", "pre_review_grade": grade(status), "grade": grade("pass")}
+
+    def test_a_grader_that_could_not_run_before_review_shows_no_rescue(self):
+        self.assertEqual(R.review_value({"v": [self.reviewed("error")]}, ["v"]), [])
+        text = "\n".join(R.review_value({"v": [self.reviewed(s) for s in ("error", "fail", "pass")]}, ["v"]))
+        self.assertIn("| v | 2 | 1 | 0 | 1 | 0 |", text)
+        self.assertEqual([R.rescued(self.reviewed(s)) for s in ("error", "fail", "pass")], [False, True, False])
+
+
 if __name__ == "__main__":
     unittest.main()

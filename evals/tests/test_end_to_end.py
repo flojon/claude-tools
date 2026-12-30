@@ -279,15 +279,16 @@ class EndToEnd(unittest.TestCase):
         self.run_eval("--variant", "outcome-oriented", plan={"default": "fix-agent"})
         self.assertEqual(self.results[0]["agent"]["review_dispatches"], 0)
 
-    def reviewed_run(self):
+    def reviewed_run(self, *options):
         """A finished run whose review turned 41 into 42."""
-        self.run_eval("--variant", "outcome-oriented", plan={"default": "review-fixes"})
+        self.run_eval("--variant", "outcome-oriented", *options, plan={"default": "review-fixes"})
         self.assertEqual(self.outcomes(), ["success"])
         time.sleep(1)  # output directories are named to the second
         return self.out / "run-001", self.results[0]
 
     def test_replay_starts_from_the_code_before_review(self):
-        source, old = self.reviewed_run()
+        source, old = self.reviewed_run("--keep", "--work-dir", str(self.t / "earlier-work"))
+        self.assertTrue(Path(old["fixture"]).is_dir())
         self.write_case(setup=[f'echo "[$GH_TOKEN]" >> {self.t / "tokens"}'])
         r = self.run_eval("--review-from", str(source), "--variant", "outcome-oriented", "--variant", "adaptive-reviews", "--keep",
                           "--out", str(self.t / "elsewhere"), plan={"default": "replay-misses", "This choice is yours": "replay-fixes"})
@@ -315,11 +316,14 @@ class EndToEnd(unittest.TestCase):
             self.assertIn("`toy-implementation`", prompt)
             self.assertIn("`origin/main`", prompt)
             self.assertNotIn("whole diff", prompt)  # how much to review is up to the variant
-            self.assertIn(str(source.parent.parent), run["settings"]["sandbox"]["filesystem"]["denyRead"])  # with the experiments next to it
+            hidden = run["settings"]["sandbox"]["filesystem"]["denyRead"]
+            self.assertIn(str(source.parent.parent), hidden)  # with the experiments next to it
+            self.assertIn(old["fixture"], hidden)  # the checkout it kept has the reviewed code
         self.assertEqual(set((self.t / "tokens").read_text().split()), {"[]"})  # setup runs beside code an agent wrote
         text = (out / "report.md").read_text()
         self.assertIn(f"| {before[:12]} | {source} | fail: criteria |", text)
         self.assertIn("starts from the same finished code", text)
+        self.assertIn("a replay has no implement stage", text)
 
     def test_replay_shows_whether_review_fixed_it(self):
         source, _ = self.reviewed_run()
@@ -339,6 +343,8 @@ class EndToEnd(unittest.TestCase):
         text = report.build_report(m, self.results)
         self.assertIn("1 ticket(s) with 5 starting points", text)
         self.assertIn("not how the effect varies across tickets", text)
+        self.assertIn("paired within starting point and repetition", text)
+        self.assertIn("| by starting point |", text)
 
     def test_replay_stopped_while_grading_is_graded_on_resume(self):
         source, _ = self.reviewed_run()
@@ -370,6 +376,22 @@ class EndToEnd(unittest.TestCase):
                 self.assertNotIn("Traceback", r.stderr)
         refused("given twice", source, source)
         refused("isn't a finished run", self.t)
+        for mode in ("--dry-run", "--retry-infra=0"):  # the file compares variants that this command leaves out
+            r = self.run_eval("--review-from", str(source), "--experiment", str(RUN.parent / "experiments/adaptive-2x2.json"),
+                              "--variant", "outcome-oriented", "--variant", "adaptive-reviews", mode)
+            self.assertIn("aren't in this experiment: adaptive-delegation", r.stderr)
+        saved = (source / "agent-code.bundle").read_bytes()
+        for damaged in (b"nonsense", saved[:-30]):
+            (source / "agent-code.bundle").write_bytes(damaged)
+            r = self.run_eval("--review-from", str(source), "--variant", "outcome-oriented")
+            self.assertIn("agent-code.bundle can't be read", r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+        (source / "agent-code.bundle").write_bytes(saved)
+        manifest = source.parent / "manifest.json"
+        text = manifest.read_text()
+        manifest.write_text(text.replace(json.loads(text)["cases"]["toy"]["dir"], str(self.t / "moved")))
+        refused("its case can't be loaded", source)
+        manifest.write_text(text)
         self.write_case(graders=[{"name": "g", "run": "no-such-command-xyz"}])
         r = self.run_eval("--review-from", str(source), "--variant", "outcome-oriented")
         self.assertIn("graders that can't run: g", r.stderr)

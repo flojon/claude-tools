@@ -47,7 +47,7 @@ For success rates with few runs the t interval is an approximation. When no bloc
 
 **Grading before and after review** compares a run with itself, so it needs far fewer runs than comparing variants to show whether review rescues or breaks results.
 
-**Replaying a review** (`--review-from`) goes one step further: every variant reviews the same code, so differences in the implementation can't hide or imitate an effect of the review. In exchange, the author's own context is gone, which matters for `self-review`, and the result is about the chosen starting points. They come from real runs, and are usually picked because they contain a known defect.
+**Replaying a review** (`--review-from`) goes one step further: every variant reviews the same code, so differences in the implementation can't hide or imitate an effect of the review. In exchange, what the main agent learned while the code was written is gone, which matters for `self-review`, and the result is about the chosen starting points. They come from real runs, and are usually picked because they contain a known defect.
 
 ## Left out on purpose
 
